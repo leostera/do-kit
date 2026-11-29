@@ -31,7 +31,7 @@ function pages(): Plugin {
     name: "dokit-pages",
     async config() {
       const rendered = await renderPages();
-      const input = Object.fromEntries(rendered.map((p) => [p.path.replace(/\/?index\.html$/, "") || "index", join(root, p.path)]));
+      const input = Object.fromEntries(rendered.map((p) => [p.path.replace(/\/?index\.html$/, "").replace(/\.html$/, "") || "index", join(root, p.path)]));
       return { build: { rollupOptions: { input } } };
     },
     configureServer(server) {

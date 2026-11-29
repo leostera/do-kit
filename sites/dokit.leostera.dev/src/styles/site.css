@@ -416,3 +416,6 @@ a.tree-use:hover { border-color: var(--ink); background: var(--tint-1); }
   .is-new { animation: none; }
   .gallery-card, .gallery-card:hover { transform: none; }
 }
+
+/* 404: the two ways back, sized to their labels. */
+.notfound-actions { max-width: 440px; margin-top: 20px; }

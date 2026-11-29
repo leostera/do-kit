@@ -143,8 +143,19 @@ function index(): string {
   return page({ path: "/", title: `do-kit — ${SITE.tagline}`, description: "Building blocks that make many Durable Objects act as one database: sharded objects, tables, global indexes, atomic calls, leased reads and work graphs, each measured against one plain object.", body });
 }
 
+/** Served by Workers static assets for any path the site doesn't have. */
+function notFound(): string {
+  const body = `<section class="plate hero-plate">
+  ${margins("ERR // 404", "DO-KIT")}
+  <h1 class="hero-title">Not on any drawing</h1>
+  <p class="hero-lead">This page doesn't exist. The layers are all on the index.</p>
+  <div class="hero-cta-row notfound-actions"><a class="btn primary" href="/">All layers</a><a class="btn" href="${SITE.repo}">GitHub <span aria-hidden="true">↗</span></a></div>
+</section>`;
+  return page({ path: "/404", title: "Not found · do-kit", description: "This page doesn't exist.", body });
+}
+
 export async function renderSite(): Promise<{ path: string; html: string }[]> {
-  const pages = [{ path: "index.html", html: index() }];
+  const pages = [{ path: "index.html", html: index() }, { path: "404.html", html: notFound() }];
   layers.forEach((l, i) => pages.push({ path: `${l.slug}/index.html`, html: renderLayer(l, layers[i - 1], layers[i + 1], layers.length) }));
   return pages;
 }
