@@ -122,7 +122,7 @@ function render(s: S): string {
     hot: hotCallout(s),
     moved: callout(250, 470, "MOVED → ONE MORE HOP", "splits are final: never a wrong answer", undefined),
   };
-  const bus = `${wire([[230, 165], [262, 165], [262, 335], [230, 335]], { cls: "d-tree" })}${wire([[262, 250], [TREE_X - 20, 250]], { cls: "d-tree", dashed: true })}${text(270, 242, "ROUTED CALLS", "d-meta")}`;
+  const bus = `${wire([[230, 165], [262, 165], [262, 335], [230, 335]], { cls: "d-tree" })}${wire([[262, 250], [TREE_X + 40, 250]], { cls: "d-tree", dashed: true, arrow: true })}${text(270, 242, "ROUTED CALLS", "d-meta")}`;
   return `${defs()}${tree}${scale}${bus}${workers}${units}${s.callout ? notes[s.callout] : ""}${packets(s)}`;
 }
 
