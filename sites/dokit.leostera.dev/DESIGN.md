@@ -29,9 +29,12 @@ was served or committed. One-object baselines in charts are `--meta`.
 
 ## Components
 
-- **Plate**: paper with an 8 px dot grid, a 1 px faint ink border, corner annotations
-  (`margins()`), no radius.
-- **Figure plate**: phase pills, autoplay and reset, a live note, the SVG drawing, action
+- **Headings stand on their own**: no eyebrows, tags, kickers or counts above or beside a title.
+- **Links are few**: the nav between pages, GitHub, durability, and the install line. Sources
+  and dates are cited as plain text, never linked to files.
+- **Plate**: paper with an 8 px dot grid, a 1 px faint ink border, no radius.
+- **Figure plate**: the only plate with corner annotations (`margins()`: FIG_00N and its
+  subject, as on a drawing's title block), phase pills, autoplay and reset, a live note, the SVG drawing, action
   buttons (warn-toned for faults), and a guarantee line.
 - **Units** (`unit()`): a framed part with a title band and screw heads; tones ink, ghost
   (not in play), accent (new or refused), ok (serving), held (hatched, writes waiting).

@@ -33,7 +33,6 @@ export const shardedCharts = [
     xLabel: "calls in flight",
     yLabel: "calls / s",
     unit: "calls/s",
-    source: load.file,
     series: lines(load, [
       ["presplit", "write", "uniform", "sharded object, 16 shards · writes", "ink", "circle"],
       ["presplit", "read", "uniform", "sharded object, 16 shards · reads", "ink", "square", true],
@@ -48,7 +47,6 @@ export const shardedCharts = [
     xLabel: "calls in flight",
     yLabel: "p99 (ms)",
     unit: "ms",
-    source: load.file,
     series: lines(load, [
       ["presplit", "write", "uniform", "sharded object, 16 shards", "ink", "circle"],
       ["single", "write", "uniform", "one Durable Object", "meta", "circle"],
@@ -61,7 +59,6 @@ export const shardedCharts = [
     xLabel: "calls in flight",
     yLabel: "calls / s",
     unit: "calls/s",
-    source: load.file,
     series: lines(load, [
       ["presplit", "read", "control-plane", "sharded object, 16 shards", "ink", "circle"],
       ["split", "read", "control-plane", "sharded object, splitting by load", "accent", "diamond"],
@@ -76,7 +73,7 @@ export function shardedTable(): string {
     const sh = point(load, { target: "presplit", operation: op, distribution: "uniform", concurrency: c });
     return `<tr><th scope="row">${label}, ${n(c)} in flight</th><td>${n(one.operationsPerSecond)} ${unit}, p50 ${ms(one.latencyMs.p50)}, p99 ${ms(one.latencyMs.p99)}${one.errors ? `, ${n(one.errors)} failed` : ""}</td><td><strong>${n(sh.operationsPerSecond)} ${unit}, p50 ${ms(sh.latencyMs.p50)}, p99 ${ms(sh.latencyMs.p99)}</strong>${sh.errors ? `, ${n(sh.errors)} failed` : ""}</td></tr>`;
   };
-  return dataTable(["1 KiB values, uniform keys", "One Durable Object", "Sharded object, 16 shards"], [row("Writes", "write", 1024, "writes/s"), row("Writes", "write", 2048, "writes/s"), row("Reads", "read", 1024, "reads/s"), row("Reads", "read", 2048, "reads/s")], load.file);
+  return dataTable(["1 KiB values, uniform keys", "One Durable Object", "Sharded object, 16 shards"], [row("Writes", "write", 1024, "writes/s"), row("Writes", "write", 2048, "writes/s"), row("Reads", "read", 1024, "reads/s"), row("Reads", "read", 2048, "reads/s")]);
 }
 
 // ---- Splits ----
@@ -90,7 +87,6 @@ export const splitCharts = [
     id: "chart-split-time",
     title: "Time to split",
     caption: `Until the new owner serves with all of its data, with 8 writers writing to random keys. 1 KiB rows; each panel has its own scale. ${day(load)}.`,
-    source: load.file,
     panels: SIZES.map((m) => ({
       title: mib(m * 1048576),
       bars: (["split", "two-copy", "legacy"] as const).map((t) => {
@@ -106,7 +102,6 @@ export const splitCharts = [
     id: "chart-split-slowest",
     title: "Slowest write during a split",
     caption: "From 1 s before the split until 1 s after it settles. Only writes to the half that moves wait.",
-    source: load.file,
     panels: SIZES.map((m) => ({
       title: mib(m * 1048576),
       bars: (["split", "two-copy", "legacy"] as const).map((t) => {
@@ -128,7 +123,7 @@ export function splitTable(): string {
     };
     return `<tr><th scope="row">${mib(m * 1048576)}</th><td><strong>${ours ? `${seconds(ours.servingMs)}, write p99 ${ms(ours.writeLatencyMs.p99)}` : "—"}</strong></td><td>${cell("two-copy")}</td><td>${cell("legacy")}</td></tr>`;
   });
-  return dataTable(["Data in the object", "Sharded object", "Freeze, snapshot into two", "v0.1: copy rows"], rows, load.file);
+  return dataTable(["Data in the object", "Sharded object", "Freeze, snapshot into two", "v0.1: copy rows"], rows);
 }
 
 // ---- ShardedTable ----
@@ -144,8 +139,8 @@ const SHARDS: readonly Def[] = [
 const withOp = (op: string) => SHARDS.map((d): Def => [d[0], op, d[2], d[3], d[4], d[5], d[6]]);
 
 export const tableCharts = [
-  lineChart({ id: "chart-table-write", title: "Table writes", caption: tableNote("One-row puts that update both indexes"), xLabel: "writes in flight", yLabel: "writes / s", unit: "writes/s", source: table.file, series: lines(table, withOp("write"), ops) }),
-  lineChart({ id: "chart-table-walk", title: "Table listings, walking the shards", caption: tableNote("Pages of 50 rows newest first within each shard, one shard a page"), xLabel: "pages in flight", yLabel: "pages / s", unit: "pages/s", source: table.file, series: lines(table, withOp("walk"), ops) }),
+  lineChart({ id: "chart-table-write", title: "Table writes", caption: tableNote("One-row puts that update both indexes"), xLabel: "writes in flight", yLabel: "writes / s", unit: "writes/s", series: lines(table, withOp("write"), ops) }),
+  lineChart({ id: "chart-table-walk", title: "Table listings, walking the shards", caption: tableNote("Pages of 50 rows newest first within each shard, one shard a page"), xLabel: "pages in flight", yLabel: "pages / s", unit: "pages/s", series: lines(table, withOp("walk"), ops) }),
   lineChart({
     id: "chart-apply-hot",
     title: "Updates of one hot row",
@@ -153,7 +148,6 @@ export const tableCharts = [
     xLabel: "updates in flight",
     yLabel: "committed / s",
     unit: "committed/s",
-    source: runs.apply.file,
     series: lines(runs.apply, [
       ["table-16", "apply", "hot", "apply, 16 shards", "ink", "circle"],
       ["table-1", "apply", "hot", "apply, 1 shard", "accent", "diamond"],
@@ -170,7 +164,7 @@ export function tableTable(): string {
     return `<td>${strong ? `<strong>${t}</strong>` : t}</td>`;
   };
   const row = (label: string, op: string, c: number, unit: string) => `<tr><th scope="row">${label}, ${n(c)} in flight</th>${["table-1", "table-4", "table-16", "table-64"].map((t) => cell(t, op, c, unit, t !== "table-1")).join("")}</tr>`;
-  return dataTable(["", "1 shard", "4 shards", "16 shards", "64 shards"], [row("Writes", "write", 1024, "/s"), row("Reads by key", "read", 1024, "/s"), row("List pages", "walk", 2048, "/s")], table.file);
+  return dataTable(["", "1 shard", "4 shards", "16 shards", "64 shards"], [row("Writes", "write", 1024, "/s"), row("Reads by key", "read", 1024, "/s"), row("List pages", "walk", 2048, "/s")]);
 }
 
 // ---- IndexedTable ----
@@ -186,9 +180,9 @@ const IDX: readonly Def[] = [
 const idxOp = (op: string) => IDX.map((d): Def => [d[0], op, d[2], d[3], d[4], d[5], d[6]]);
 
 export const indexedCharts = [
-  lineChart({ id: "chart-indexed-list", title: "Listings: pages per second", caption: indexedNote("Pages of 50 newest first. IndexedTable: one team's, from one index shard. ShardedTable: the whole table, from every shard"), xLabel: "pages in flight", yLabel: "pages / s", unit: "pages/s", source: indexed.file, series: lines(indexed, idxOp("list"), ops) }),
-  lineChart({ id: "chart-indexed-read", title: "Reads: by email, or by key", caption: indexedNote("IndexedTable: lookup by email through the index. ShardedTable: get by key"), xLabel: "reads in flight", yLabel: "reads / s", unit: "reads/s", source: indexed.file, series: lines(indexed, idxOp("read"), ops) }),
-  lineChart({ id: "chart-indexed-create", title: "Creates: rows per second", caption: indexedNote("New rows, only if absent; the indexed table reserves the email first"), xLabel: "creates in flight", yLabel: "creates / s", unit: "creates/s", source: indexed.file, series: lines(indexed, idxOp("create"), ops) }),
+  lineChart({ id: "chart-indexed-list", title: "Listings: pages per second", caption: indexedNote("Pages of 50 newest first. IndexedTable: one team's, from one index shard. ShardedTable: the whole table, from every shard"), xLabel: "pages in flight", yLabel: "pages / s", unit: "pages/s", series: lines(indexed, idxOp("list"), ops) }),
+  lineChart({ id: "chart-indexed-read", title: "Reads: by email, or by key", caption: indexedNote("IndexedTable: lookup by email through the index. ShardedTable: get by key"), xLabel: "reads in flight", yLabel: "reads / s", unit: "reads/s", series: lines(indexed, idxOp("read"), ops) }),
+  lineChart({ id: "chart-indexed-create", title: "Creates: rows per second", caption: indexedNote("New rows, only if absent; the indexed table reserves the email first"), xLabel: "creates in flight", yLabel: "creates / s", unit: "creates/s", series: lines(indexed, idxOp("create"), ops) }),
 ];
 
 export function indexedListAt(c: number): { one: Point; ours: Point } {
@@ -206,8 +200,8 @@ const ATOMIC = (distribution: string): Def[] => [
 ];
 
 export const atomicCharts = [
-  lineChart({ id: "chart-atomic", title: "Atomic calls across shards", caption: `Puts of 1 KiB to distinct keys drawn from 10,000, on 16 shards. 10 s per point, ${day(atomic)}.`, xLabel: "calls in flight", yLabel: "calls / s", unit: "calls/s", source: atomic.file, series: lines(atomic, ATOMIC("uniform"), ops) }),
-  lineChart({ id: "chart-atomic-hot", title: "Atomic calls on eight hot keys", caption: `Keys drawn from 8, so calls meet each other's holds. ${day(atomic)}.`, xLabel: "calls in flight", yLabel: "calls / s", unit: "calls/s", source: atomic.file, series: lines(atomic, ATOMIC("hot"), ops) }),
+  lineChart({ id: "chart-atomic", title: "Atomic calls across shards", caption: `Puts of 1 KiB to distinct keys drawn from 10,000, on 16 shards. 10 s per point, ${day(atomic)}.`, xLabel: "calls in flight", yLabel: "calls / s", unit: "calls/s", series: lines(atomic, ATOMIC("uniform"), ops) }),
+  lineChart({ id: "chart-atomic-hot", title: "Atomic calls on eight hot keys", caption: `Keys drawn from 8, so calls meet each other's holds. ${day(atomic)}.`, xLabel: "calls in flight", yLabel: "calls / s", unit: "calls/s", series: lines(atomic, ATOMIC("hot"), ops) }),
 ];
 
 export function atomicTable(): string {
@@ -216,15 +210,15 @@ export function atomicTable(): string {
     return `<td>${n(p.operationsPerSecond)}/s, p50 ${ms(p.latencyMs.p50)}</td>`;
   };
   const rows = levels(atomic).filter((c) => [1, 64, 1024].includes(c)).map((c) => `<tr><th scope="row">${n(c)} in flight</th>${["multi-2", "atomic-2", "multi-4", "atomic-4"].map((op) => cell(op, c)).join("")}</tr>`);
-  return dataTable(["Keys drawn from 10,000", "Plain call, 2 keys", "atomically, 2 keys", "Plain call, 4 keys", "atomically, 4 keys"], rows, atomic.file);
+  return dataTable(["Keys drawn from 10,000", "Plain call, 2 keys", "atomically, 2 keys", "Plain call, 4 keys", "atomically, 4 keys"], rows);
 }
 
 // ---- Leased reads ----
 
 const leased = runs.leased;
 export const leasedCharts = [
-  lineChart({ id: "chart-leased", title: "One hot key: reads per second", caption: `One key of 1 KiB, read by drivers in five regions, each an isolate that keeps its sub-lease in memory. ${day(leased)}.`, xLabel: "reads in flight", yLabel: "reads / s", unit: "reads/s", source: leased.file, series: lines(leased, [["reader-leased", "read", "hot", "leased reads: isolate sub-lease, relays, source", "ink", "circle"], ["reader-single", "read", "hot", "one Durable Object", "meta", "square"]], ops) }),
-  lineChart({ id: "chart-leased-mixed", title: "The same key, written by 1% of calls", caption: `Each write is acknowledged once the leases on its key are over or given back. ${day(leased)}.`, xLabel: "calls in flight", yLabel: "calls / s", unit: "calls/s", source: leased.file, series: lines(leased, [["reader-leased", "mixed", "hot", "leased reads", "ink", "circle"], ["reader-single", "mixed", "hot", "one Durable Object", "meta", "square"]], ops) }),
+  lineChart({ id: "chart-leased", title: "One hot key: reads per second", caption: `One key of 1 KiB, read by drivers in five regions, each an isolate that keeps its sub-lease in memory. ${day(leased)}.`, xLabel: "reads in flight", yLabel: "reads / s", unit: "reads/s", series: lines(leased, [["reader-leased", "read", "hot", "leased reads: isolate sub-lease, relays, source", "ink", "circle"], ["reader-single", "read", "hot", "one Durable Object", "meta", "square"]], ops) }),
+  lineChart({ id: "chart-leased-mixed", title: "The same key, written by 1% of calls", caption: `Each write is acknowledged once the leases on its key are over or given back. ${day(leased)}.`, xLabel: "calls in flight", yLabel: "calls / s", unit: "calls/s", series: lines(leased, [["reader-leased", "mixed", "hot", "leased reads", "ink", "circle"], ["reader-single", "mixed", "hot", "one Durable Object", "meta", "square"]], ops) }),
 ];
 
 export function leasedTable(): string {
@@ -234,7 +228,7 @@ export function leasedTable(): string {
     const src = ours.leased ? `; the source served ${n(ours.leased.sourceDirectReadsPerSecond + ours.leased.sourceRelayReadsPerSecond)}/s through ${ours.leased.relays} relays` : "";
     return `<tr><th scope="row">${n(c)} in flight</th><td>${n(one.operationsPerSecond)} reads/s, p50 ${ms(one.latencyMs.p50)}</td><td><strong>${n(ours.operationsPerSecond)} reads/s, p50 ${ms(ours.latencyMs.p50)}</strong>${src}</td></tr>`;
   });
-  return dataTable(["In flight", "One Durable Object", "Leased reads"], rows, leased.file);
+  return dataTable(["In flight", "One Durable Object", "Leased reads"], rows);
 }
 
 // ---- Work graphs ----
@@ -265,7 +259,6 @@ export const workgraphCharts = [
     xLabel: "runners",
     yLabel: "speedup (×)",
     unit: "×",
-    source: workgraph.file,
     series: [
       ...SHAPES.map(([shape, label, tone, marker]): Series => {
         const pts = scaling.filter((p) => p.shape === shape);
@@ -282,11 +275,11 @@ export function workgraphTable(): string {
     const { t1, t64 } = workgraphRow(shape);
     return `<tr><th scope="row">${label}</th><td>${seconds(t1)}</td><td><strong>${seconds(t64)}</strong></td><td>${(t1 / t64).toFixed(1)}×</td></tr>`;
   });
-  return dataTable(["Graph", "One runner", "64 runners", "Speedup"], rows, workgraph.file);
+  return dataTable(["Graph", "One runner", "64 runners", "Speedup"], rows);
 }
 
 // ---- Shared ----
 
-export function dataTable(head: readonly string[], rows: readonly string[], source: string): string {
-  return `<div class="data-table-wrap"><table class="data-table"><thead><tr>${head.map((h, i) => `<th scope="col"${i === 0 ? ' class="th-first"' : ""}>${h}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table><p class="chart-source">Data: <a href="https://github.com/leostera/do-kit/blob/main/bench/results/${source}">bench/results/${source}</a></p></div>`;
+export function dataTable(head: readonly string[], rows: readonly string[]): string {
+  return `<div class="data-table-wrap"><table class="data-table"><thead><tr>${head.map((h, i) => `<th scope="col"${i === 0 ? ' class="th-first"' : ""}>${h}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`;
 }

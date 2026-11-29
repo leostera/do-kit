@@ -10,12 +10,10 @@ export const indexedPage: LayerPage = {
   fig: "FIG_004",
   name: "IndexedTable",
   short: "Indexed table",
-  pkg: "@leostera/do-kit/indexed",
   lead: "Global indexes on shards of their own: lookups by another column in one call, unique values across the whole table, and listings within a partition that read one index shard a page.",
   card: "Global indexes on their own shards: one-call lookups by another column, unique values across the table, listings by partition.",
   figure,
   thumbStep: 3,
-  thumbCaption: "reserve · row + outbox · deliver · return",
   why: {
     heading: "Why reach for global indexes",
     body: [
@@ -35,7 +33,6 @@ export const indexedPage: LayerPage = {
   specs: [
     { label: "Lookup", value: "One call to one index shard" },
     { label: "Listing", value: "Within one partition value" },
-    { label: "Model", value: "[specs/indexed-write.ts](https://github.com/leostera/do-kit/blob/main/specs/indexed-write.ts)" },
   ],
   code: {
     title: "Global indexes",
@@ -78,9 +75,4 @@ await t.list({ index: "byTeam", partition: ["core"], direction: "desc", limit: 5
     ],
     charts: indexedCharts,
   },
-  links: [
-    { label: "RFD0003", href: "https://github.com/leostera/do-kit/blob/main/docs/rfds/RFD0003-indexed-table.md" },
-    { label: "Source", href: "https://github.com/leostera/do-kit/tree/main/src/indexed" },
-    { label: "Example: accounts", href: "https://github.com/leostera/do-kit/tree/main/examples/indexed-table/accounts" },
-  ],
 };

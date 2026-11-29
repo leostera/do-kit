@@ -12,12 +12,10 @@ export const splitPage: LayerPage = {
   fig: "FIG_002",
   name: "Splits",
   short: "Splits",
-  pkg: "@leostera/do-kit/sharded",
   lead: "How a shard hands half of its keys to a new object: one storage snapshot, a claim, and a commit. Seconds, not minutes, and the object keeps serving.",
   card: "A split moves only the half that leaves, with one snapshot. Writes to that half wait; everything else goes on.",
   figure,
   thumbStep: 3,
-  thumbCaption: "warm · hold · snapshot · claim · commit",
   why: {
     heading: "Why a split is cheap",
     body: [
@@ -37,7 +35,6 @@ export const splitPage: LayerPage = {
   specs: [
     { label: "Compat flag", value: "`durable_object_snapshots`" },
     { label: "Gives up after", value: "`splitTimeoutMs`, 60 s" },
-    { label: "Model", value: "[specs/snapshot-split.ts](https://github.com/leostera/do-kit/blob/main/specs/snapshot-split.ts)" },
   ],
   code: {
     title: "The split policy",
@@ -65,9 +62,4 @@ protected override splitPolicy: SplitPolicy = {
     table: splitTable(),
     charts: splitCharts,
   },
-  links: [
-    { label: "RFD0001 · Splitting", href: "https://github.com/leostera/do-kit/blob/main/docs/rfds/RFD0001-sharded-object.md#splitting" },
-    { label: "RFD0011 · Size splits", href: "https://github.com/leostera/do-kit/blob/main/docs/rfds/RFD0011-size-splits.md" },
-    { label: "Performance", href: "https://github.com/leostera/do-kit/blob/main/docs/performance.md#how-long-a-split-takes" },
-  ],
 };

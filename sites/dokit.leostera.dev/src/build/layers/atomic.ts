@@ -12,12 +12,10 @@ export const atomicPage: LayerPage = {
   fig: "FIG_005",
   name: "atomically",
   short: "Atomic calls",
-  pkg: "@leostera/do-kit/sharded",
   lead: "Keys on different shards that must change together, all or nothing. One call to the primary shard, which prepares on the others, decides, and commits.",
   card: "All-or-nothing across shards: the primary prepares, the others hold their keys until the outcome, then every share applies.",
   figure,
   thumbStep: 3,
-  thumbCaption: "call · prepare · hold · decide · commit",
   why: {
     heading: "Why reach for atomic calls",
     body: [
@@ -37,7 +35,6 @@ export const atomicPage: LayerPage = {
   specs: [
     { label: "Hold deadline", value: `\`ATOMIC_HOLD_MS\`, ${hold / 1000} s` },
     { label: "Method", value: "`gather` · `check` · `apply` · `applied`" },
-    { label: "Model", value: "[specs/atomic-across-shards.ts](https://github.com/leostera/do-kit/blob/main/specs/atomic-across-shards.ts)" },
   ],
   code: {
     title: "An atomic method, as benchmarked",
@@ -71,9 +68,4 @@ const outcome = await sharded(env.KV, "kv").atomically(["a", "m", "x"], "put", [
     table: atomicTable(),
     charts: atomicCharts,
   },
-  links: [
-    { label: "RFD0008", href: "https://github.com/leostera/do-kit/blob/main/docs/rfds/RFD0008-atomic-calls-across-shards.md" },
-    { label: "RFD0006 · routeOf", href: "https://github.com/leostera/do-kit/blob/main/docs/rfds/RFD0006-co-location.md" },
-    { label: "Source", href: "https://github.com/leostera/do-kit/blob/main/src/sharded/atomic.ts" },
-  ],
 };

@@ -2,7 +2,7 @@
 import type { AnyFigure } from "../figures/engine.ts";
 import { escape, md } from "./html.ts";
 import { href, renderLayer, type LayerPage } from "./layer-page.ts";
-import { margins, page, SITE } from "./layout.ts";
+import { page, SITE } from "./layout.ts";
 import { shardedPage } from "./layers/sharded.ts";
 import { splitPage } from "./layers/split.ts";
 import { tablePage } from "./layers/table.ts";
@@ -29,9 +29,7 @@ function thumbnail(fig: AnyFigure, steps: number): string {
 
 function card(l: LayerPage): string {
   return `<a class="plate gallery-card" href="${href(l)}">
-  ${margins(`${l.fig}S`, l.short.toUpperCase())}
-  <div class="gallery-card-head"><span class="variant-pill">${escape(l.fig)}</span><span class="pkg-tag">${escape(l.pkg)}</span></div>
-  <div class="gallery-card-svg">${thumbnail(l.figure, l.thumbStep)}<p class="gallery-card-caption">${escape(l.thumbCaption)}</p></div>
+  <div class="gallery-card-svg">${thumbnail(l.figure, l.thumbStep)}</div>
   <div class="gallery-card-meta">
     <h3 class="gallery-card-title"><span>${escape(l.name)}</span><span class="gallery-card-arrow">Inspect →</span></h3>
     <p class="gallery-card-desc">${md(l.card)}</p>
@@ -76,7 +74,7 @@ const TREE: readonly Branch[] = [
 
 function branch(b: Branch): string {
   const target = b.fig && byFig(b.fig);
-  const use = b.use ? (target ? `<a class="tree-use" href="${href(target)}"><span class="tree-fig">${b.fig}</span>${md(b.use)}</a>` : `<span class="tree-use">${b.fig ? `<span class="tree-fig">${b.fig}</span>` : ""}${md(b.use)}</span>`) : "";
+  const use = b.use ? (target ? `<a class="tree-use" href="${href(target)}">${md(b.use)}</a>` : `<span class="tree-use">${md(b.use)}</span>`) : "";
   return `<li><div class="tree-row"><span class="tree-when">${md(b.when)}</span>${use}</div>${b.kids ? `<ul>${b.kids.map(branch).join("")}</ul>` : ""}</li>`;
 }
 
@@ -96,16 +94,14 @@ function comparison(): string {
     r("The same key, with 1% of calls writing it", "RelayReads", fmt(at(runs.leased, "reader-single", "mixed", 1024, "hot"), "calls/s", "p50"), `<strong>${fmt(at(runs.leased, "reader-leased", "mixed", 1024, "hot"), "calls/s", "p50")}</strong>`),
     r("Change 2 keys together, 1,024 in flight", "atomically", "one transaction, within one object's limit", `${fmt(at(runs.atomic, "presplit", "atomic-2", 1024, "uniform"), "calls/s", "p50")} across 16 shards`),
   ];
-  return dataTable(["What you do", "One Durable Object", "With do-kit", "Layer"], rows, "*.json");
+  return dataTable(["What you do", "One Durable Object", "With do-kit", "Layer"], rows);
 }
 
 function index(): string {
   const throughput = shardedCharts[0]!;
   const body = `<section class="plate hero-plate">
-  ${margins("INDEX // 00", "DO-KIT")}
   <div class="hero-grid">
     <div>
-      <div class="hero-tags"><span class="variant-pill">Interactive technical manual</span><span class="pkg-tag">leostera/do-kit</span></div>
       <h1 class="hero-title">do-kit</h1>
       <p class="hero-subtitle">${escape(SITE.tagline)}.</p>
       <p class="hero-lead">Building blocks that make many Durable Objects act as one database. Split an object by key, keep a table across the pieces, index it globally, lend out a hot key, make a few keys change together, or spread a big job over many runners. Take only the layers your problem needs.</p>
@@ -114,7 +110,7 @@ function index(): string {
       <div class="install-box"><span class="install-cmd"><span class="prompt" aria-hidden="true">$</span><code id="install-cmd">bun add github:leostera/do-kit</code></span><button class="btn ghost btn-sm" type="button" data-copy="#install-cmd">Copy</button></div>
       <div class="hero-cta-row">
         <a class="btn primary" href="${SITE.repo}">GitHub <span aria-hidden="true">↗</span></a>
-        <a class="btn" href="/sharded-object/">Start FIG_001 →</a>
+        <a class="btn" href="/sharded-object/">Start with ShardedObject →</a>
       </div>
     </div>
   </div>
@@ -124,19 +120,18 @@ function index(): string {
   </div>
 </section>
 
-<div class="section-bar"><h2>Which layer do you need? <span class="section-count">START FROM WHAT IS GOING WRONG</span></h2><span class="hint">None of these? A plain Durable Object is simpler and as fast</span></div>
+<div class="section-bar"><h2>Which layer do you need?</h2></div>
 <section class="plate tree-plate" aria-label="Which layer do you need">
-  ${margins("DECISION // 00", "ONE OBJECT CAN'T KEEP UP. WITH WHAT?")}
   <ul class="tree">${TREE.map(branch).join("")}</ul>
+  <p class="tree-none">None of these? A plain Durable Object is simpler and as fast.</p>
 </section>
 
-<div class="section-bar"><h2>Layers <span class="section-count">FIG_001 – FIG_00${layers.length}</span></h2><span class="hint">Select a plate to play its cutaway and read its interface</span></div>
+<div class="section-bar"><h2>Layers</h2></div>
 <section class="gallery-grid" aria-label="Layers">${layers.map(card).join("")}</section>
 
-<div class="section-bar" id="measured"><h2>Against one Durable Object <span class="section-count">MEASURED ${day(runs.load)} – ${day(runs.apply)}</span></h2><span class="hint">Drivers in five regions · 10 s per point · same code on one object</span></div>
+<div class="section-bar" id="measured"><h2>Against one Durable Object</h2></div>
 <section class="plate measured-plate" aria-label="Compared with one Durable Object">
-  ${margins("BENCH // 00", "MEASURED ON CLOUDFLARE")}
-  <div class="measured-body"><p>Each row runs the same code on one plain Durable Object, with the same table schema or the same key and value. Sharding pays at high load, not low: below a few hundred calls in flight one object is as fast or faster, because a sharded call is routed and a new shard may be placed far from the caller.</p></div>
+  <div class="measured-body"><p>Each row runs the same code on one plain Durable Object, with the same table schema or the same key and value, measured from drivers in five regions for 10 s a point, ${day(runs.load)} to ${day(runs.apply)}. Sharding pays at high load, not low: below a few hundred calls in flight one object is as fast or faster, because a sharded call is routed and a new shard may be placed far from the caller.</p></div>
   ${comparison()}
   <div class="chart-grid chart-grid-1">${throughput}</div>
 </section>`;
@@ -146,7 +141,6 @@ function index(): string {
 /** Served by Workers static assets for any path the site doesn't have. */
 function notFound(): string {
   const body = `<section class="plate hero-plate">
-  ${margins("ERR // 404", "DO-KIT")}
   <h1 class="hero-title">Not on any drawing</h1>
   <p class="hero-lead">This page doesn't exist. The layers are all on the index.</p>
   <div class="hero-cta-row notfound-actions"><a class="btn primary" href="/">All layers</a><a class="btn" href="${SITE.repo}">GitHub <span aria-hidden="true">↗</span></a></div>

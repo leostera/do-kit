@@ -12,12 +12,10 @@ export const tablePage: LayerPage = {
   fig: "FIG_003",
   name: "ShardedTable",
   short: "Sharded table",
-  pkg: "@leostera/do-kit/table",
   lead: "Typed rows on a sharded object: indexes in every shard, conditional writes on a version per row, commands that decide inside the row's shard, and listings that walk the shards with a cursor that survives splits.",
   card: "Typed rows with per-shard indexes, versioned writes, in-shard commands, and listings that walk one shard a page.",
   figure,
   thumbStep: 4,
-  thumbCaption: "ifVersion · byCreated · one shard a page",
   why: {
     heading: "Why reach for a sharded table",
     body: [
@@ -37,7 +35,6 @@ export const tablePage: LayerPage = {
   specs: [
     { label: "Batches", value: "One transaction per shard, up to 1,000 rows" },
     { label: "Filters", value: "`=` `!=` `<` `<=` `>` `>=` `isNull` `notNull` `prefix` `contains`" },
-    { label: "Model", value: "[specs/shard-walk.ts](https://github.com/leostera/do-kit/blob/main/specs/shard-walk.ts)" },
   ],
   code: {
     title: "Declare the table",
@@ -71,9 +68,4 @@ const page = await t.list({ index: "byCreated", direction: "desc", where: [{ col
     table: tableTable(),
     charts: tableCharts,
   },
-  links: [
-    { label: "RFD0002", href: "https://github.com/leostera/do-kit/blob/main/docs/rfds/RFD0002-sharded-table.md" },
-    { label: "RFD0010 · Commands", href: "https://github.com/leostera/do-kit/blob/main/docs/rfds/RFD0010-table-commands.md" },
-    { label: "Example: kv", href: "https://github.com/leostera/do-kit/tree/main/examples/sharded-table/kv" },
-  ],
 };

@@ -11,12 +11,10 @@ export const workgraphPage: LayerPage = {
   fig: "FIG_007",
   name: "Work graphs",
   short: "Work graphs",
-  pkg: "@leostera/do-kit/workgraph",
   lead: "Work too big for one invocation's CPU, spread over many runners. You write a graph of pure units; do-kit cuts it into chunks that each fit one invocation, and runners pull them from a coordinator.",
   card: "A graph of pure units, cut into chunks that fit one invocation, pulled by N runners; results keyed by their inputs and reused.",
   figure,
   thumbStep: 4,
-  thumbCaption: "plan · lease · compute · store by hash",
   why: {
     heading: "Why reach for work graphs",
     body: [
@@ -36,7 +34,6 @@ export const workgraphPage: LayerPage = {
   specs: [
     { label: "Unit cost", value: "At least about 10 ms, for ~1% overhead" },
     { label: "Bound", value: "T₁/N + T∞" },
-    { label: "Model", value: "[specs/work-graph-run.ts](https://github.com/leostera/do-kit/blob/main/specs/work-graph-run.ts)" },
   ],
   code: {
     title: "A graph, planned and run",
@@ -73,9 +70,4 @@ await workGraphResults(env.GRAPH_RESULTS, ownResultsName("pack-1234")).get(plan,
     table: workgraphTable(),
     charts: workgraphCharts,
   },
-  links: [
-    { label: "RFD0005", href: "https://github.com/leostera/do-kit/blob/main/docs/rfds/RFD0005-work-graphs.md" },
-    { label: "Source", href: "https://github.com/leostera/do-kit/tree/main/src/workgraph" },
-    { label: "Bench method", href: "https://github.com/leostera/do-kit/blob/main/bench/README.md#work-graphs" },
-  ],
 };

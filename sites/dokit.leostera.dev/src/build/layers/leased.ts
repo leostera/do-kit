@@ -15,12 +15,10 @@ export const leasedPage: LayerPage = {
   fig: "FIG_006",
   name: "Leased reads",
   short: "Leased reads",
-  pkg: "@leostera/do-kit/leased",
   lead: "One hot key, read through relays and isolates, never stale. The object that holds the key lends it out for a second at a time, and a write waits only until those leases are over or given back.",
   card: "A hot key lent to relays a second at a time: isolates read it from memory, and a write is acknowledged once the leases are back.",
   figure,
   thumbStep: 3,
-  thumbCaption: "source · relays · isolate sub-leases",
   why: {
     heading: "Why reach for leased reads",
     body: [
@@ -39,8 +37,6 @@ export const leasedPage: LayerPage = {
   },
   specs: [
     { label: "Lease", value: `${LEASE / 1000} s, renewed ${RENEW} ms early` },
-    { label: "Wiring", value: "[bench/worker/src/leased.ts](https://github.com/leostera/do-kit/blob/main/bench/worker/src/leased.ts), about 150 lines" },
-    { label: "Model", value: "[specs/leased-reads.ts](https://github.com/leostera/do-kit/blob/main/specs/leased-reads.ts)" },
   ],
   code: {
     title: "A write, in the source",
@@ -72,9 +68,4 @@ async write(name: string, key: string, value: string): Promise<void> {
     table: leasedTable(),
     charts: leasedCharts,
   },
-  links: [
-    { label: "README · Leased reads", href: "https://github.com/leostera/do-kit#leased-reads-one-hot-key-read-through-relays" },
-    { label: "RFD0004", href: "https://github.com/leostera/do-kit/blob/main/docs/rfds/RFD0004-leased-reads.md" },
-    { label: "Source", href: "https://github.com/leostera/do-kit/tree/main/src/leased" },
-  ],
 };

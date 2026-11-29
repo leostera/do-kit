@@ -22,7 +22,6 @@ export interface LineChart {
   readonly yLabel: string;
   readonly unit: string;
   readonly series: readonly Series[];
-  readonly source: string;
 }
 
 const W = 640;
@@ -91,7 +90,6 @@ ${grid}<line x1="${L}" x2="${L + pw}" y1="${T + ph}" y2="${T + ph}" class="c-axi
 <figcaption><span class="chart-title">${escape(c.title)}</span><span class="chart-cap">${escape(c.caption)}</span></figcaption>
 ${svg}
 <ul class="chart-legend">${c.series.map(legendItem).join("")}</ul>
-<p class="chart-source">Data: <a href="https://github.com/leostera/do-kit/blob/main/bench/results/${escape(c.source)}">bench/results/${escape(c.source)}</a></p>
 </figure>`;
 }
 
@@ -101,7 +99,7 @@ export interface Panel {
 }
 
 /** One panel per group, each on its own scale, every bar labelled with its value (bench/plot.ts's panels). */
-export function panelChart(c: { id: string; title: string; caption: string; panels: readonly Panel[]; legend: readonly { label: string; tone: Tone }[]; source: string }): string {
+export function panelChart(c: { id: string; title: string; caption: string; panels: readonly Panel[]; legend: readonly { label: string; tone: Tone }[] }): string {
   const gap = 18;
   const pw = (W - 16 - gap * (c.panels.length - 1)) / c.panels.length;
   const top = 26;
@@ -128,6 +126,5 @@ export function panelChart(c: { id: string; title: string; caption: string; pane
 <figcaption><span class="chart-title">${escape(c.title)}</span><span class="chart-cap">${escape(c.caption)}</span></figcaption>
 <svg viewBox="0 0 ${W} ${h}" role="img" aria-label="${escape(c.title)}" class="chart-svg">${body}</svg>
 <ul class="chart-legend">${legend}</ul>
-<p class="chart-source">Data: <a href="https://github.com/leostera/do-kit/blob/main/bench/results/${escape(c.source)}">bench/results/${escape(c.source)}</a></p>
 </figure>`;
 }

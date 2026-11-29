@@ -9,16 +9,12 @@ export const SITE = {
   tagline: "A database à la carte for Durable Objects",
 };
 
-export interface Crumb {
-  readonly fig: string;
-  readonly name: string;
-}
-
 export interface Shell {
   readonly path: string;
   readonly title: string;
   readonly description: string;
-  readonly crumb?: Crumb;
+  /** A layer page: the nav offers the way back to all of them. */
+  readonly allLayers?: boolean;
   readonly body: string;
 }
 
@@ -26,9 +22,7 @@ const THEME_BOOT = `(function(){try{if(localStorage.getItem("dokit-theme")==="bl
 
 export function page(s: Shell): string {
   const url = `${SITE.origin}${s.path}`;
-  const crumb = s.crumb
-    ? `<span class="nav-crumb">/ ${escape(s.crumb.fig)} // ${escape(s.crumb.name)}</span><a class="btn ghost nav-all" href="/">All layers</a>`
-    : "";
+  const allLayers = s.allLayers ? `<a class="btn ghost nav-all" href="/">All layers</a>` : "";
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -54,7 +48,7 @@ export function page(s: Shell): string {
   <div class="site-nav-inner">
     <div class="nav-left">
       <a class="brand" href="/"><span class="brand-stamp">do-kit</span><span class="brand-title">Durable Objects, à la carte</span></a>
-      ${crumb}
+      ${allLayers}
     </div>
     <div class="nav-right">
       <a class="btn ghost" href="/#measured">Measured</a>
@@ -71,7 +65,7 @@ ${s.body}
 </main>
 <footer class="site-footer">
   <span>do-kit — ${escape(SITE.tagline)} · Keys: <kbd>←</kbd>/<kbd>→</kbd> pages · <kbd>Space</kbd> play/pause · <kbd>I</kbd> invert</span>
-  <span>Source: <a href="${SITE.repo}">leostera/do-kit ↗</a> · MIT · Inside one object: <a href="https://github.com/avenceslau/durability">durability ↗</a></span>
+  <span><a href="${SITE.repo}">GitHub ↗</a> · MIT · Inside one object: <a href="https://github.com/avenceslau/durability">durability ↗</a></span>
 </footer>
 </body>
 </html>

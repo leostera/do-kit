@@ -19,12 +19,10 @@ export const shardedPage: LayerPage = {
   fig: "FIG_001",
   name: "ShardedObject",
   short: "Sharded object",
-  pkg: "@leostera/do-kit/sharded",
   lead: "One Durable Object that splits itself into shards as it gets busy. You write it as one object; Workers follow the splits without a line changed.",
   card: "Write one object; it splits by key when a shard stays busy, and Workers learn the splits lazily, one extra hop at most.",
   figure: sharded,
   thumbStep: 6,
-  thumbCaption: `split at ${calls} calls/s · 4 shards · one hop to learn`,
   why: {
     heading: "Why reach for a sharded object",
     body: [
@@ -44,7 +42,6 @@ export const shardedPage: LayerPage = {
   specs: [
     { label: "Storage", value: "SQLite-backed Durable Objects" },
     { label: "Split trigger", value: `${calls} calls/s for ${window} s, or ${splitAt / 1024 ** 3} GiB` },
-    { label: "Model", value: "[specs/snapshot-split.ts](https://github.com/leostera/do-kit/blob/main/specs/snapshot-split.ts)" },
   ],
   code: {
     title: "One object to write",
@@ -84,9 +81,4 @@ const shards = await counters.call(["apples", "pears"], "add", [2, 1]);
     table: shardedTable(),
     charts: shardedCharts,
   },
-  links: [
-    { label: "RFD0001", href: "https://github.com/leostera/do-kit/blob/main/docs/rfds/RFD0001-sharded-object.md" },
-    { label: "Source", href: "https://github.com/leostera/do-kit/tree/main/src/sharded" },
-    { label: "Example: counters", href: "https://github.com/leostera/do-kit/tree/main/examples/sharded-object/counters" },
-  ],
 };
