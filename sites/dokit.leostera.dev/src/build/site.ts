@@ -4,10 +4,11 @@ import { escape, md } from "./html.ts";
 import { href, renderLayer, type LayerPage } from "./layer-page.ts";
 import { margins, page, SITE } from "./layout.ts";
 import { shardedPage } from "./layers/sharded.ts";
+import { splitPage } from "./layers/split.ts";
 import { dataTable, shardedCharts } from "./measured.ts";
 import { day, ms, n, point, runs } from "./results.ts";
 
-export const layers: readonly LayerPage[] = [shardedPage];
+export const layers: readonly LayerPage[] = [shardedPage, splitPage];
 
 function byFig(fig: string): LayerPage | undefined {
   return layers.find((l) => l.fig === fig);

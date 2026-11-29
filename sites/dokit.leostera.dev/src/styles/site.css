@@ -55,7 +55,7 @@ html.blueprint {
   --meta: #a3c3ea;
   --body-text: #dcebff;
   --accent: #ffc35c;
-  --accent-tint: #3a4a5a;
+  --accent-tint: #173f78;
   --accent-faint: #ffc35c55;
   --ok: #70f2c4;
   --ok-tint: #0e4f69;
@@ -274,6 +274,8 @@ a.tree-use:hover { border-color: var(--ink); background: var(--tint-1); }
 .d-rail.is-accent { fill: var(--accent-tint); stroke: var(--accent); }
 .d-rail-text { font-size: 9px; font-weight: 700; letter-spacing: 0.06em; fill: var(--ink-strong); }
 .d-tick { stroke: var(--ink-soft); stroke-width: 1; }
+.d-stage { font-size: 13px; font-weight: 700; letter-spacing: 0.02em; fill: var(--ink-strong); }
+.d-stage.is-warn { fill: var(--accent); }
 .d-cell-text { font-size: 9.5px; font-weight: 700; fill: var(--ink-strong); }
 .d-callout-title { font-family: var(--font-sans) !important; font-stretch: 85%; font-size: 17px; font-weight: 800; letter-spacing: 0.02em; fill: var(--ink-strong); }
 .d-callout-sub { font-size: 9.5px; letter-spacing: 0.1em; text-transform: uppercase; fill: var(--ink-soft); }

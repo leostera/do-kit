@@ -23,6 +23,8 @@ interface S extends Base {
   readonly workers: readonly Worker[];
   readonly callout: "half" | "hot" | "moved" | null;
   readonly splitting: readonly string[];
+  /** The shards the last split made, which the callout points at. */
+  readonly newest: readonly string[];
 }
 
 /** The object hosting a shard: its bits without trailing zeros (src/sharded hostBits). */
@@ -79,7 +81,7 @@ function render(s: S): string {
   const units = s.shards
     .map((sh) => {
       const { x, y } = leafBox(sh.bits);
-      const isNew = s.fresh.includes(sh.bits);
+      const isNew = s.newest.includes(sh.bits);
       const held = s.splitting.includes(sh.bits);
       const body = [
         text(x + 10, y + 34, "OBJECT", "d-meta"),
@@ -87,9 +89,9 @@ function render(s: S): string {
         text(x + 10, y + 52, "CALLS/S", "d-meta"),
         text(x + LEAF_W - 10, y + 52, String(sh.load), `d-value${sh.load > THRESHOLD ? " is-over" : ""}`, "end"),
         gauge(x + 10, y + 60, LEAF_W - 20, sh.load, MAX, THRESHOLD),
-        sh.hot ? `<g class="d-hotkey">${text(x + 10, y + 79, "▲ ONE KEY: 1/3 OF CALLS", "d-warn-text")}</g>` : text(x + 10, y + 79, `owns hashes ${sh.bits || "∅"}…`, "d-meta"),
+        sh.hot ? `<g class="d-hotkey">${text(x + 10, y + 79, "HOT KEY: 1/3 OF CALLS", "d-warn-text")}</g>` : text(x + 10, y + 79, `owns hashes ${sh.bits || "∅"}…`, "d-meta"),
       ].join("");
-      return unit(x, y, LEAF_W, LEAF_H, body, { id: sh.bits, title: `SHARD ${sh.bits === "" ? '""' : sh.bits}`, tone: isNew ? "accent" : held ? "held" : "ink", fresh: isNew, bolts: true });
+      return unit(x, y, LEAF_W, LEAF_H, body, { id: sh.bits, title: `SHARD ${sh.bits === "" ? '""' : sh.bits}`, tone: isNew || sh.hot ? "accent" : held ? "held" : "ink", fresh: s.fresh.includes(sh.bits), bolts: true });
     })
     .join("");
 
@@ -100,7 +102,7 @@ function render(s: S): string {
       const [lo, hi] = span(sh.bits);
       const x0 = TREE_X + lo * TREE_W;
       const w = (hi - lo) * TREE_W;
-      return `<rect x="${x0 + 1}" y="${railY}" width="${w - 2}" height="16" class="d-rail${s.fresh.includes(sh.bits) ? " is-accent" : ""}"/>${text(x0 + w / 2, railY + 11.5, sh.bits === "" ? "all hashes" : `${sh.bits}…`, "d-rail-text", "middle")}`;
+      return `<rect x="${x0 + 1}" y="${railY}" width="${w - 2}" height="16" class="d-rail${s.newest.includes(sh.bits) ? " is-accent" : ""}"/>${text(x0 + w / 2, railY + 11.5, sh.bits === "" ? "all hashes" : `${sh.bits}…`, "d-rail-text", "middle")}`;
     })
     .join("");
   const ticks = Array.from({ length: 17 }, (_, i) => `<line x1="${TREE_X + (i * TREE_W) / 16}" x2="${TREE_X + (i * TREE_W) / 16}" y1="${railY + 18}" y2="${railY + (i % 4 ? 22 : 26)}" class="d-tick"/>`).join("");
@@ -116,11 +118,20 @@ function render(s: S): string {
     .join("");
 
   const notes = {
-    half: callout(1080, 30, "ONLY HALF MOVES", `${objectName("0")} keeps its object`, [leafBox("1").x + LEAF_W - 20, leafBox("1").y - 4], { anchor: "end", accent: true }),
+    half: halfCallout(s),
     hot: hotCallout(s),
     moved: callout(250, 470, "MOVED → ONE MORE HOP", "splits are final: never a wrong answer", undefined),
   };
-  return `${defs()}${tree}${scale}${workers}${units}${s.callout ? notes[s.callout] : ""}${packets(s)}`;
+  const bus = `${wire([[230, 165], [262, 165], [262, 335], [230, 335]], { cls: "d-tree" })}${wire([[262, 250], [TREE_X - 20, 250]], { cls: "d-tree", dashed: true })}${text(270, 242, "ROUTED CALLS", "d-meta")}`;
+  return `${defs()}${tree}${scale}${bus}${workers}${units}${s.callout ? notes[s.callout] : ""}${packets(s)}`;
+}
+
+function halfCallout(s: S): string {
+  const target = s.newest[s.newest.length - 1];
+  if (target === undefined) return "";
+  const { x, y } = leafBox(target);
+  const stays = target.slice(0, -1) + "0";
+  return callout(1080, 30, "ONLY HALF MOVES", `${objectName(stays)} keeps its object`, [x + LEAF_W - 24, y - 4], { anchor: "end", accent: true });
 }
 
 function hotCallout(s: S): string {
@@ -156,11 +167,11 @@ function splitAll(s: S): S {
     } else shards.push(sh);
   }
   const known = shards.map((sh) => sh.bits);
-  return { ...s, shards, fresh, callout: fresh.length ? "half" : null, splitting: [], workers: [{ ...s.workers[0]!, known: ancestors(known) }, s.workers[1]!] };
+  return { ...s, shards, fresh, newest: fresh, callout: fresh.length ? "half" : null, splitting: [], workers: [{ ...s.workers[0]!, known: ancestors(known) }, s.workers[1]!] };
 }
 
 function load(by: number) {
-  return (s: S): S => burst({ ...s, shards: s.shards.map((sh) => ({ ...sh, load: Math.min(MAX - 20, sh.load + by) })), callout: null });
+  return (s: S): S => burst({ ...s, shards: s.shards.map((sh) => ({ ...sh, load: Math.min(MAX - 20, sh.load + by) })), callout: null, newest: [] });
 }
 
 function staleCall(s: S): Step<S>[] {
@@ -172,12 +183,12 @@ function staleCall(s: S): Step<S>[] {
     {
       phase: 2,
       note: `Worker B still thinks shard \`${deepestKnown || "∅"}\` is whole, and sends a key hashing to \`${target}…\` to ${"`"}${objectName(deepestKnown)}${"`"}. That object split since: it answers \`moved\`, naming the split.`,
-      apply: (x) => ({ ...settle(x), callout: "moved", packets: [{ d: callPath(1, wrong), tone: "ink" }, { d: pathOf(callPoints(1, wrong).reverse()), tone: "accent", delay: 1.1, label: "moved" }] }),
+      apply: (x) => ({ ...settle(x), newest: [], callout: "moved", packets: [{ d: callPath(1, wrong), tone: "ink" }, { d: pathOf(callPoints(1, wrong).reverse()), tone: "accent", delay: 1.1, label: "moved" }] }),
     },
     {
       phase: 2,
       note: `Worker B learns the split, keeps it in the isolate and the colo cache, and sends the key to \`${objectName(target)}\`. A stale map cost one extra hop.`,
-      apply: (x) => ({ ...settle(x), callout: "moved", workers: [x.workers[0]!, { ...x.workers[1]!, known: ancestors(x.shards.map((sh) => sh.bits)) }], packets: [{ d: callPath(1, target), tone: "ok" }] }),
+      apply: (x) => ({ ...settle(x), newest: [], callout: "moved", workers: [x.workers[0]!, { ...x.workers[1]!, known: ancestors(x.shards.map((sh) => sh.bits)) }], packets: [{ d: callPath(1, target), tone: "ok" }] }),
     },
   ];
 }
@@ -192,6 +203,7 @@ const initial = (): S => ({
   ],
   callout: null,
   splitting: [],
+  newest: [],
 });
 
 export const sharded = defineFigure<S>({
@@ -212,20 +224,20 @@ export const sharded = defineFigure<S>({
       apply: (s) => splitAll(settle(s)),
       hold: 3400,
     },
-    ...staleCall({ ...initial(), shards: [{ bits: "0", load: 260 }, { bits: "1", load: 260 }], workers: [{ name: "WORKER A", known: [""] }, { name: "WORKER B", known: [] }] }),
+    ...staleCall({ ...initial(), newest: [], shards: [{ bits: "0", load: 260 }, { bits: "1", load: 260 }], workers: [{ name: "WORKER A", known: [""] }, { name: "WORKER B", known: [] }] }),
     { phase: 1, note: "Both halves get busy in turn, and each splits on its own. No shard counts were chosen up front.", apply: (s) => load(240)(settle(s)) },
     { phase: 1, note: "`0` keeps `acct#` as `00`; `1` keeps `acct#1` as `10`. The new halves, `01` and `11`, are new objects.", apply: (s) => splitAll(settle(s)), hold: 3400 },
     {
       phase: 3,
       note: "One key takes a third of the calls. A key lives on one shard, so splitting cannot spread it: a key read far more than written is what **leased reads** are for.",
-      apply: (s) => ({ ...settle(s), callout: "hot", shards: s.shards.map((sh) => (sh.bits === "01" ? { ...sh, load: 560, hot: true } : sh)) }),
+      apply: (s) => ({ ...settle(s), callout: "hot", newest: [], shards: s.shards.map((sh) => (sh.bits === "01" ? { ...sh, load: 560, hot: true } : sh)) }),
       hold: 3800,
     },
   ],
   actions: [
     { id: "load", label: "Send load", steps: () => [{ phase: 1, note: "More calls reach every shard. A shard above 400 calls a second for 5 s splits.", apply: (s) => load(220)(settle(s)) }, { phase: 1, note: "Each busy shard splits by its next bit; the half that stays keeps its object. (This drawing stops at four shards; `maxDepth` 12 allows 4,096.)", apply: (s) => splitAll(settle(s)) }] },
     { id: "stale", label: "Call from a stale Worker", steps: (s) => (s.shards.length > 1 ? staleCall(s) : [{ phase: 2, note: "Nothing has split yet, so every Worker's map is right. Send load first.", apply: settle }]) },
-    { id: "hot", label: "One hot key", warn: true, steps: () => [{ phase: 3, note: "One key takes a third of the calls. Its shard cannot split a single key: the most popular key caps what one shard serves.", apply: (s) => ({ ...settle(s), callout: "hot", shards: s.shards.map((sh, i) => (i === s.shards.length - 1 || sh.bits === "01" ? { ...sh, load: 560, hot: true } : sh)) }) }] },
+    { id: "hot", label: "One hot key", warn: true, steps: () => [{ phase: 3, note: "One key takes a third of the calls. Its shard cannot split a single key: the most popular key caps what one shard serves.", apply: (s) => ({ ...settle(s), callout: "hot", newest: [], shards: s.shards.map((sh, i) => (i === s.shards.length - 1 || sh.bits === "01" ? { ...sh, load: 560, hot: true } : sh)) }) }] },
   ],
   render,
 });

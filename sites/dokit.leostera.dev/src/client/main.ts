@@ -68,6 +68,9 @@ class Player {
     this.pills = [...root.querySelectorAll<HTMLElement>("[data-phase]")];
     this.autoButton = root.querySelector("[data-autoplay]")!;
     this.autoplay = !reducedMotion;
+    // ?step=N opens the drawing paused at step N of its script, so a link shows what the sender saw.
+    const at = Number(new URLSearchParams(location.search).get("step"));
+    if (Number.isInteger(at) && at > 0) this.jump(Math.min(at, fig.script.length));
     this.syncAutoplay();
     this.autoButton.addEventListener("click", () => this.setAutoplay(!this.autoplay));
     root.querySelector("[data-reset]")!.addEventListener("click", () => this.reset());
@@ -81,6 +84,16 @@ class Player {
       if (visible && this.autoplay && this.timer === undefined) this.schedule(900);
       if (!visible) this.stop();
     }).observe(root);
+  }
+
+  private jump(to: number): void {
+    this.autoplay = false;
+    for (const step of this.fig.script.slice(0, to)) this.state = (step as Step<Base>).apply(this.state);
+    this.scriptAt = to;
+    const last = this.fig.script[to - 1]!;
+    this.state = { ...this.state, fresh: [], packets: [] };
+    this.draw(last.note, last.phase);
+    this.counter.textContent = `${to} / ${this.fig.script.length}`;
   }
 
   toggle(): void {
