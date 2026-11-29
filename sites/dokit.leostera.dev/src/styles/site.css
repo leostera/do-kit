@@ -281,6 +281,7 @@ a.tree-use:hover { border-color: var(--ink); background: var(--tint-1); }
 .d-cell-text { font-size: 9.5px; font-weight: 700; fill: var(--ink-strong); }
 .d-callout-title { font-family: var(--font-sans) !important; font-stretch: 85%; font-size: 17px; font-weight: 800; letter-spacing: 0.02em; fill: var(--ink-strong); }
 .d-callout-sub { font-size: 9.5px; letter-spacing: 0.1em; text-transform: uppercase; fill: var(--ink-soft); }
+.d-callout-sub .d-code { text-transform: none; letter-spacing: 0; font-weight: 600; }
 .d-callout.is-accent .d-callout-title { fill: var(--accent); }
 .d-pkt { offset-rotate: 0deg; animation: pkt-travel 1.5s cubic-bezier(0.45, 0, 0.25, 1) both; }
 .d-pkt circle { fill: var(--ink); stroke: var(--paper); stroke-width: 1.5; }

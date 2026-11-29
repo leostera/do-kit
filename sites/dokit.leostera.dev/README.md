@@ -7,7 +7,11 @@ its interface, and what it measured against one Durable Object.
 bun install
 bun run dev      # http://localhost:5173, pages re-render when content, figures or bench/results change
 bun run build    # type-check, then static files in dist/ for Workers static assets
+bun run deploy   # build, then cf deploy ./dist: an assets-only Worker on dokit.leostera.dev
 ```
+
+The deploy needs the account that owns the leostera.dev zone; see the TODO in
+`cloudflare.config.ts`. Deploy only from `main`.
 
 - `src/build/` renders every page at build time (`site.ts` lists them). Numbers come from
   `../../bench/results/*.json` through `results.ts`, and a lookup that finds no measured point

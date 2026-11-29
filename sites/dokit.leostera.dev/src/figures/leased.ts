@@ -72,7 +72,7 @@ function render(s: S): string {
   ].join("");
   const labels = `${text(512, SRC.y + 46, "LEASES", "d-meta")}${text(812, 30, "SUB-LEASES", "d-meta")}${text(1080, 470, "readers in five regions →", "d-meta", "end")}`;
   const notes =
-    s.mode === "held" ? callout(40, 400, "HELD UNTIL GIVEN BACK", "toRevoke: relays return their leases", [SRC.x + 60, SRC.y + SRC.h], { accent: true })
+    s.mode === "held" ? callout(40, 400, "HELD UNTIL GIVEN BACK", "`toRevoke`: relays return their leases", [SRC.x + 60, SRC.y + SRC.h], { accent: true })
     : s.mode === "written" ? callout(40, 400, "RECENTLY WRITTEN", "WRITTEN_MS (10 s): not lent to relays", [SRC.x + 30, SRC.y + SRC.h], { accent: true })
     : s.lost ? callout(40, 400, "A RELAY IS GONE", "its lease runs out: ≤ 1 s, never stale", [RELAY(2).x, RELAY(2).y + 60], { accent: true })
     : "";

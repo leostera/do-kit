@@ -55,7 +55,15 @@ export function callout(x: number, y: number, title: string, sub: string, to?: r
   const [left, right] = anchor === "start" ? [x, x + width] : [x - width, x];
   const from: [number, number] = to && to[0] > right ? [right + 8, y - 5] : to && to[0] < left ? [left - 8, y - 5] : [(left + right) / 2, to && to[1] > y ? y + 22 : y - 18];
   const leader = to ? wire([from, to], { arrow: true, accent: o.accent ?? false }) : "";
-  return `<g class="d-callout${o.accent ? " is-accent" : ""}">${leader}<text x="${x}" y="${y}" class="d-callout-title"${anchor === "end" ? ' text-anchor="end"' : ""}>${esc(title)}</text><text x="${x}" y="${y + 15}" class="d-callout-sub"${anchor === "end" ? ' text-anchor="end"' : ""}>${esc(sub)}</text></g>`;
+  return `<g class="d-callout${o.accent ? " is-accent" : ""}">${leader}<text x="${x}" y="${y}" class="d-callout-title"${anchor === "end" ? ' text-anchor="end"' : ""}>${esc(title)}</text><text x="${x}" y="${y + 15}" class="d-callout-sub"${anchor === "end" ? ' text-anchor="end"' : ""}>${codeSpans(sub)}</text></g>`;
+}
+
+/** Text with `backticked` identifiers kept in their own case: the line around them is set in capitals. */
+function codeSpans(text: string): string {
+  return text
+    .split("`")
+    .map((part, i) => (i % 2 === 1 ? `<tspan class="d-code">${esc(part)}</tspan>` : esc(part)))
+    .join("");
 }
 
 /** A horizontal gauge: value against a maximum, with a threshold mark. */
