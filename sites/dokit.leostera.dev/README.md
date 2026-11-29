@@ -10,8 +10,8 @@ bun run build    # type-check, then static files in dist/ for Workers static ass
 bun run deploy   # build, then cf deploy ./dist: an assets-only Worker on dokit.leostera.dev
 ```
 
-The deploy needs the account that owns the leostera.dev zone; see the TODO in
-`cloudflare.config.ts`. Deploy only from `main`.
+It deploys to Leo's personal account (cf profile `default`), which owns the leostera.dev zone.
+Deploy only code that is on `origin/main`.
 
 - `src/build/` renders every page at build time (`site.ts` lists them). Numbers come from
   `../../bench/results/*.json` through `results.ts`, and a lookup that finds no measured point

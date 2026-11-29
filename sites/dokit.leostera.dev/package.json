@@ -7,7 +7,7 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "check": "tsc --noEmit",
-    "deploy": "bun run build && cf deploy ./dist"
+    "deploy": "bun run build && CLOUDFLARE_ACCOUNT_ID=0f436d2aabf1f872be90b8dd9d5715e6 cf --profile default deploy ./dist"
   },
   "devDependencies": {
     "@fontsource-variable/archivo": "^5.3.0",
