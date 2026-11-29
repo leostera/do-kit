@@ -1,0 +1,6 @@
+node_modules/
+dist/
+# Rendered by src/build/site.ts on every dev start and build.
+/index.html
+/*/index.html
+!/public/
