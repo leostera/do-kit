@@ -90,7 +90,7 @@ function render(s: S): string {
     ...[0, 1, 2, 3].map((i) => wire([[COORD.x + COORD.w, COORD.y + 80], [680, COORD.y + 80], [680, RUN(i).y + 38], [RUN(i).x, RUN(i).y + 38]], { cls: "d-tree", dashed: !s.started })),
     wire([[700, RUN(3).y + 76 - 20], [700, STORE.y + 55], [STORE.x + STORE.w, STORE.y + 55]], { cls: "d-tree", arrow: true }),
   ].join("");
-  const labels = `${text(304, 152, "planWorkGraph", "d-meta")}${text(686, COORD.y + 72, "LEASES", "d-meta")}${text(706, STORE.y + 48, "WRITE RESULTS", "d-meta")}`;
+  const labels = `${text(304, 152, "PLAN", "d-meta")}${text(686, COORD.y + 72, "LEASES", "d-meta")}${text(636, STORE.y + 48, "STORE", "d-meta")}`;
   const bound = `${text(720, 445, "TIME ON N RUNNERS ≥ T₁/N + T∞", "d-stage")}${text(720, 462, "its work over N, plus its longest chain of chunks", "d-meta")}`;
   const note = s.runners.includes("lost") ? callout(1060, 30, "FAULTS COST WHAT THEY REDO", "only the missing units are computed again", [RUN(s.runners.indexOf("lost")).x + 200, RUN(s.runners.indexOf("lost")).y], { anchor: "end", accent: true }) : s.run > 1 && reused ? callout(1060, 30, "A LATER RUN REUSES", "same inputs, same hash: nothing to compute", [STORE.x + STORE.w - 40, STORE.y], { anchor: "end", accent: true }) : "";
   return `${defs()}${wires}${labels}${graph}${coord}${runners}${store}${bound}${note}${packets(s)}`;
