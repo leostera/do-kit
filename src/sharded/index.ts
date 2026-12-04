@@ -34,11 +34,12 @@ export { RouteMismatch, ShardFull, SpansShards, ShardedClient, sharded, type Cal
 declare global {
   /** An opaque handle on a point-in-time copy of an object's storage; it can only be sent over RPC. */
   interface DurableObjectSnapshot {}
-  interface DurableObjectStorage {
-    snapshot?(options?: { bookmark?: string }): Promise<DurableObjectSnapshot>;
-    onNextSessionRestore?(target: DurableObjectSnapshot | string): Promise<string>;
-  }
 }
+
+type SnapshottableStorage = {
+  snapshot?(options?: { bookmark?: string }): Promise<DurableObjectSnapshot>;
+  onNextSessionRestore?(target: DurableObjectSnapshot | string): Promise<string>;
+};
 
 /** When a shard splits, and how. */
 export interface SplitPolicy {
@@ -2081,11 +2082,12 @@ export abstract class ShardedObject<Env = unknown, V = unknown> extends DurableO
 
   private async copyTo(right: string, epoch: number, live: () => boolean, steps: Steps): Promise<"native" | "logical"> {
     const mode = this.policy.copy ?? "auto";
-    if (mode !== "logical" && typeof this.ctx.storage.snapshot === "function") {
+    const storage = this.ctx.storage as unknown as SnapshottableStorage;
+    if (mode !== "logical" && typeof storage.snapshot === "function") {
       let snapshot: DurableObjectSnapshot | null = null;
       let t = Date.now();
       try {
-        snapshot = await this.ctx.storage.snapshot();
+        snapshot = await storage.snapshot();
       } catch (error) {
         if (mode === "native") throw error; // auto: no snapshots here (local development)
       }
@@ -2529,7 +2531,7 @@ export abstract class ShardedObject<Env = unknown, V = unknown> extends DurableO
     const started = Date.now();
     try {
       this.restoring = true;
-      await this.ctx.storage.onNextSessionRestore!(snapshot);
+      await (this.ctx.storage as unknown as SnapshottableStorage).onNextSessionRestore!(snapshot);
     } catch (error) {
       // One pending restore per object: an earlier attempt's. Claiming tells which it was.
       if (!String(error).includes("already been scheduled")) throw error;
