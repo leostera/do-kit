@@ -36,9 +36,11 @@ interface TableMethods {
 export type Untyped = {
   call(keys: readonly string[], method: string, payloads: readonly unknown[] | null): Promise<{ positions: readonly number[]; result: readonly unknown[] }[]>;
   read(keys: readonly string[], method: string, payloads: readonly unknown[] | null): Promise<{ positions: readonly number[]; result: readonly unknown[] }[]>;
+  readBelow(keys: readonly string[], method: string, payloads: readonly unknown[] | null): Promise<{ positions: readonly number[]; result: readonly unknown[] }[]>;
   scan(method: string, ...args: unknown[]): Promise<unknown[]>;
   scanShard(bits: string, method: string, ...args: unknown[]): Promise<{ ok: unknown } | { split: string[] } | { absent: true }>;
   knownLeaves(): Promise<string[]>;
+  wipe(): Promise<number>;
 };
 
 /** Shards one page in shard order may ask, when those before it run out partway. */
@@ -78,7 +80,7 @@ export class TableClient<Row extends RowShape, C extends Commands<Row> = {}> {
   protected readonly client: Untyped;
   protected readonly primaryKey: keyof Row & string;
   private readonly indexes: Readonly<Record<string, readonly string[]>>;
-  private readonly commands: C | null;
+  protected readonly commands: C | null;
   protected readonly schema: TableSchema<Row>;
 
   constructor(

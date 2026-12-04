@@ -2,7 +2,7 @@
 // knows, learns new ones from "moved" answers, and shares what it learned in the isolate and the
 // colo (Cache API). Splits are final, so stale knowledge costs hops, never correctness.
 import { ATOMIC_HOLD_MS, atomicTxId, type AtomicAnswer, type AtomicOutcome, type AtomicShardResult, type AtomicStep, type Outcome } from "./atomic.js";
-import { assertKey } from "./values.js";
+import { assertKey, compareText } from "./values.js";
 import { hashBit, keyHash } from "./hash.js";
 import { hostBits, shardObjectName, nodeName, type CallAnswer, type NodeDescription, type ShardedObject, type StubOptions } from "./index.js";
 import { Overloaded, overloadRegistry, parseOverloadAnswer, runtimeOverload, type OverloadClass } from "./overload.js";
@@ -174,6 +174,8 @@ const CACHE_ORIGIN = "https://do-kit.invalid/v2/";
  * name), shared by every client in this isolate.
  */
 const knownSplits = new Map<string, Set<string>>();
+/** Split keys per node `bits`, for range-split trees (RFD0012). */
+const knownRangeSplits = new Map<string, Map<string, string>>();
 /**
  * Each object's presplit depth, once a shard said so: every node above it is split (it never
  * existed), so calls go straight to that depth. Without it, each isolate would ask the shards
@@ -257,6 +259,8 @@ export interface ShardedClientOptions {
    * these; one of a kind the client does not know is a plain Overloaded with that kind.
    */
   readonly overloads?: readonly OverloadClass[];
+  /** Routes keys by range split keys rather than by hash bits (RFD0012). */
+  readonly range?: boolean;
 }
 
 /** What one call of the client took: its shard calls, the answers that sent it again, and its slowest shard. */
@@ -363,6 +367,7 @@ export class ShardedClient<T extends Rpc.DurableObjectBranded> {
 
   private readonly presplitHint: number;
   private readonly routeOf: ((key: string) => string) | null;
+  private readonly isRange: boolean;
   private readonly callTimeoutMs: number | null;
   private readonly overloads: ReadonlyMap<string, OverloadClass>;
   constructor(namespace: DurableObjectNamespace<T>, name: string, options: ShardedClientOptions = {}) {
@@ -375,6 +380,8 @@ export class ShardedClient<T extends Rpc.DurableObjectBranded> {
     this.onCall = options.onCall ?? null;
     this.presplitHint = options.presplitHint ?? 0;
     this.routeOf = options.routeOf ?? null;
+    this.isRange = options.range === true;
+    if (this.isRange && (this.routeOf || this.presplitHint > 0)) throw new Error(`sharded ${name}: range-split trees do not use routeOf or presplitHint`);
     if (options.callTimeoutMs !== undefined && !(options.callTimeoutMs > 0 && options.callTimeoutMs <= 2 ** 31 - 1)) throw new Error(`sharded ${name}: callTimeoutMs must be a positive number of ms`);
     this.callTimeoutMs = options.callTimeoutMs ?? null;
     this.overloads = overloadRegistry(name, options.overloads);
@@ -388,12 +395,22 @@ export class ShardedClient<T extends Rpc.DurableObjectBranded> {
       if (knownSplits.size > MAX_KNOWN_OBJECTS) {
         const oldest = knownSplits.keys().next().value!;
         knownSplits.delete(oldest);
+        knownRangeSplits.delete(oldest);
         knownPresplit.delete(oldest);
         hintRejected.delete(oldest);
         loadedFromCache.delete(oldest);
       }
     }
     return set;
+  }
+
+  private get rangeSplits(): Map<string, string> {
+    let map = knownRangeSplits.get(this.identity);
+    if (!map) {
+      void this.splits; // enforces MAX_KNOWN_OBJECTS
+      knownRangeSplits.set(this.identity, (map = new Map()));
+    }
+    return map;
   }
 
   /** Marks this object as just used, so it is the last its isolate forgets. */
@@ -428,6 +445,17 @@ export class ShardedClient<T extends Rpc.DurableObjectBranded> {
     let bits = "";
     while (this.isSplit(bits)) bits += hashBit(hash, bits.length);
     return bits;
+  }
+
+  /** The deepest known range node owning `key` (`below`: highest shard with keys `< key`). */
+  private shardForRange(key: string, below = false): string {
+    let bits = "";
+    for (;;) {
+      const piv = this.rangeSplits.get(bits);
+      if (piv === undefined) return bits;
+      const goLeft = below ? compareText(key, piv) <= 0 : compareText(key, piv) < 0;
+      bits = `${bits}${goLeft ? "0" : "1"}`;
+    }
   }
 
   private stub(bits: string): DurableObjectStub<ShardedObject<never, unknown>> {
@@ -527,6 +555,15 @@ export class ShardedClient<T extends Rpc.DurableObjectBranded> {
   }
 
   /**
+   * Like `read`, for a range-split tree when probing an exclusive upper bound `upper` (`lo < upper <= hi`),
+   * such as the top of a descending range page.
+   */
+  async readBelow<M extends KeyMethods<T>>(keys: readonly string[], method: M, payloads: readonly Payload<T[M]>[] | null, ...args: Rest<T[M]>): Promise<ShardResult<Result<T[M]>>[]> {
+    if (!this.isRange) throw new Error(`sharded ${this.name}: readBelow is only for range-split trees`);
+    return this.route<Result<T[M]>>(false, keys, method, payloads, this.method(method, args, true), true, true);
+  }
+
+  /**
    * Like `call`, for keys that must be handled together by one shard (an all-or-nothing update):
    * throws SpansShards, before anything is applied, if they belong to more than one.
    */
@@ -544,7 +581,10 @@ export class ShardedClient<T extends Rpc.DurableObjectBranded> {
   }
 
   /** How `route` calls a shard for a method of the subclass. */
-  private method(method: string, args: readonly unknown[]): Invoke {
+  private method(method: string, args: readonly unknown[], below = false): Invoke {
+    if (this.isRange) {
+      return (stub, bits, keys, payloads, _hashes, deadline) => stub.shardedRangeCall(this.name, bits, method, keys, payloads, args, below, this.stubOptions, deadline, Date.now()) as Promise<CallAnswer<unknown>>;
+    }
     return (stub, bits, keys, payloads, hashes, deadline) => stub.shardedCall(this.name, bits, method, keys, payloads, args, this.stubOptions, this.presplitTo, hashes, deadline, Date.now()) as Promise<CallAnswer<unknown>>;
   }
 
@@ -748,14 +788,15 @@ export class ShardedClient<T extends Rpc.DurableObjectBranded> {
    * error carries what each did (CallOutcomes). `idempotent`: a call that writes nothing, sent
    * again once after an error of unknown outcome.
    */
-  private route<R>(oneShard: boolean, keys: readonly string[], method: string, payloads: readonly unknown[] | null, invoke: Invoke, idempotent = false): Promise<ShardResult<R>[]> {
-    return this.tallied("call", method, (tally) => this.routeTallied<R>(oneShard, keys, method, payloads, invoke, idempotent, tally));
+  private route<R>(oneShard: boolean, keys: readonly string[], method: string, payloads: readonly unknown[] | null, invoke: Invoke, idempotent = false, below = false): Promise<ShardResult<R>[]> {
+    return this.tallied("call", method, (tally) => this.routeTallied<R>(oneShard, keys, method, payloads, invoke, idempotent, tally, below));
   }
 
-  private async routeTallied<R>(oneShard: boolean, keys: readonly string[], method: string, payloads: readonly unknown[] | null, invoke: Invoke, idempotent: boolean, tally: Tally | null): Promise<ShardResult<R>[]> {
+  private async routeTallied<R>(oneShard: boolean, keys: readonly string[], method: string, payloads: readonly unknown[] | null, invoke: Invoke, idempotent: boolean, tally: Tally | null, below = false): Promise<ShardResult<R>[]> {
     if (payloads && payloads.length !== keys.length) throw new Error(`sharded ${this.name}: ${payloads.length} payloads for ${keys.length} keys (payloads line up with keys)`);
     await this.loadCache();
-    const hashes = keys.map((key) => this.routeHash(key));
+    if (this.isRange) for (const key of keys) assertKey(key);
+    const hashes = this.isRange ? keys : keys.map((key) => this.routeHash(key));
     const out: ShardResult<R>[] = [];
     let pending = keys.map((_, i) => i);
     const backoff = new Backoff(`sharded ${this.name}`, this.notReadyWaitMs);
@@ -774,7 +815,7 @@ export class ShardedClient<T extends Rpc.DurableObjectBranded> {
       let stale = false;
       const groups = new Map<string, number[]>();
       for (const i of pending) {
-        const bits = this.shardFor(hashes[i]!);
+        const bits = this.isRange ? this.shardForRange(keys[i]!, below) : this.shardFor(hashes[i]!);
         let group = groups.get(bits);
         if (!group) groups.set(bits, (group = []));
         group.push(i);
@@ -804,7 +845,7 @@ export class ShardedClient<T extends Rpc.DurableObjectBranded> {
           else if ("overloaded" in answer) throw this.overloaded(bits, answer.overloaded);
           else if ("moved" in answer) {
             if (tally) tally.retries.moved++;
-            this.learn(answer.moved, answer.presplit);
+            this.learn(answer.moved, answer.presplit, answer.splitKeys);
             retry.push(...positions);
           } else if ("stale" in answer) {
             if (tally) tally.retries.stale++;
@@ -881,7 +922,7 @@ export class ShardedClient<T extends Rpc.DurableObjectBranded> {
         else if ("overloaded" in answer) throw this.overloaded(bits, answer.overloaded);
         else if ("moved" in answer) {
           if (tally) tally.retries.moved++;
-          this.learn(answer.moved, answer.presplit);
+          this.learn(answer.moved, answer.presplit, answer.splitKeys);
           await visit(bits, depth + 1);
         } else if ("stale" in answer) {
           if (tally) tally.retries.stale++;
@@ -923,9 +964,9 @@ export class ShardedClient<T extends Rpc.DurableObjectBranded> {
       if ("overloaded" in answer) throw this.overloaded(bits, answer.overloaded);
       if ("moved" in answer) {
         if (tally) tally.retries.moved++;
-        this.learn(answer.moved, answer.presplit);
+        this.learn(answer.moved, answer.presplit, answer.splitKeys);
         // Moved, yet not known to be split below `bits`: this client's map is behind; the root says.
-        if (!this.isSplit(bits)) this.learn(bits, answer.presplit);
+        if (!this.isSplit(bits)) this.learn(bits, answer.presplit, answer.splitKeys);
       } else if ("stale" in answer) {
         if (tally) tally.retries.stale++;
         if (attempt >= 3) throw new Error(`sharded ${this.name}: shard ${bits} is not part of the object (was it wiped?)`);
@@ -979,7 +1020,7 @@ export class ShardedClient<T extends Rpc.DurableObjectBranded> {
         const answer = (await this.stub(bits).shardedWipe(this.name, bits)) as CallAnswer<{ wiped: boolean }>;
         if ("ok" in answer) wiped += answer.ok.wiped ? 1 : 0;
         else if ("moved" in answer) {
-          this.learn(answer.moved, answer.presplit);
+          this.learn(answer.moved, answer.presplit, answer.splitKeys);
           await visit(bits, depth + 1);
         } else if ("stale" in answer) stale = true;
         else {
@@ -1031,15 +1072,27 @@ export class ShardedClient<T extends Rpc.DurableObjectBranded> {
   /** Drops what this client knows of the object's splits, here and in the colo: it was stale. */
   private forget(): void {
     this.splits.clear();
+    knownRangeSplits.delete(this.identity);
     knownPresplit.delete(this.identity);
     if (this.presplitHint > 0) hintRejected.add(this.identity);
     void this.dropCache();
   }
 
-  private learn(bits: string, presplit: number | undefined): void {
+  private learn(bits: string, presplit: number | undefined, splitKeys?: Readonly<Record<string, string>>): void {
     const newDepth = presplit !== undefined && presplit !== this.presplitTo;
     if (newDepth) knownPresplit.set(this.identity, presplit);
-    if (this.isSplit(bits) && !newDepth) return;
+    let newRangeKey = false;
+    if (splitKeys) {
+      const map = this.rangeSplits;
+      for (const [b, piv] of Object.entries(splitKeys)) {
+        if (map.get(b) !== piv) {
+          map.set(b, piv);
+          this.splits.add(b);
+          newRangeKey = true;
+        }
+      }
+    }
+    if (this.isSplit(bits) && !newDepth && !newRangeKey) return;
     // A node that split had split ancestors: all of them are known to be split. Those above the
     // presplit depth are known without listing them.
     for (let i = this.presplitTo; i <= bits.length; i++) this.splits.add(bits.slice(0, i));
@@ -1086,8 +1139,12 @@ export class ShardedClient<T extends Rpc.DurableObjectBranded> {
     try {
       const hit = await (caches as CacheStorage & { default: Cache }).default.match(CACHE_ORIGIN + this.identity);
       if (!hit) return;
-      const cached = (await hit.json()) as { splits: string[]; presplit: number };
+      const cached = (await hit.json()) as { splits: string[]; presplit: number; splitKeys?: Record<string, string> };
       for (const bits of cached.splits) this.splits.add(bits);
+      if (cached.splitKeys) {
+        const map = this.rangeSplits;
+        for (const [b, piv] of Object.entries(cached.splitKeys)) map.set(b, piv);
+      }
       if (cached.presplit > 0 && !knownPresplit.has(this.identity)) knownPresplit.set(this.identity, cached.presplit);
     } catch {
       // the cache is an optimisation only
@@ -1104,9 +1161,14 @@ export class ShardedClient<T extends Rpc.DurableObjectBranded> {
     try {
       const cache = (caches as CacheStorage & { default: Cache }).default;
       const hit = await cache.match(CACHE_ORIGIN + this.identity);
-      const cached = hit ? ((await hit.json()) as { splits?: string[] }) : null;
+      const cached = hit ? ((await hit.json()) as { splits?: string[]; splitKeys?: Record<string, string> }) : null;
       for (const bits of cached?.splits ?? []) this.splits.add(bits);
-      const body = JSON.stringify({ splits: [...this.splits], presplit: this.presplitTo });
+      const splitKeys = this.isRange ? Object.assign({}, cached?.splitKeys, Object.fromEntries(this.rangeSplits)) : undefined;
+      if (splitKeys) {
+        const map = this.rangeSplits;
+        for (const [b, piv] of Object.entries(splitKeys)) map.set(b, piv);
+      }
+      const body = JSON.stringify({ splits: [...this.splits], presplit: this.presplitTo, ...(splitKeys ? { splitKeys } : {}) });
       await (caches as CacheStorage & { default: Cache }).default.put(CACHE_ORIGIN + this.identity, new Response(body, { headers: { "cache-control": "max-age=86400", "content-type": "application/json" } }));
     } catch {
       // the cache is an optimisation only

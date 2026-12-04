@@ -184,14 +184,20 @@ export abstract class ShardedTable<Env, Row extends RowShape> extends ShardedObj
    */
   async tableApply(keys: readonly string[], payloads: readonly ApplyRequest[]): Promise<ApplyOutcome<unknown>[]> {
     this.ready();
-    // An IndexedTable reserves a write's index entries before the write: a command can't.
-    if (this.keepsGlobalIndexes()) throw new Error("apply is not supported on an IndexedTable: its writes reserve their index entries first; use put");
     const commands = payloads.map(({ command }) => {
       const fn = Object.hasOwn(this.commands, command) ? this.commands[command] : undefined;
       if (typeof fn !== "function") throw new Error(`no command ${JSON.stringify(command)}`);
       return fn;
     });
-    return this.transact(keys, () => keys.map((key, i) => this.applyOne(key, payloads[i]!, commands[i]!)));
+    return this.applyBatch(keys, () => keys.map((key, i) => this.applyOne(key, payloads[i]!, commands[i]!)));
+  }
+
+  /**
+   * Runs one `tableApply` batch: `transact(keys, run)` by default; `IndexedTable` wraps it to
+   * deliver global index changes before returning.
+   */
+  protected applyBatch(keys: readonly string[], run: () => ApplyOutcome<unknown>[]): Promise<ApplyOutcome<unknown>[]> {
+    return this.transact(keys, run);
   }
 
   private applyOne(key: string, request: ApplyRequest, command: Commands<Row>[string]): ApplyOutcome<unknown> {

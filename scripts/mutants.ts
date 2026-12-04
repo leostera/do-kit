@@ -456,6 +456,13 @@ const MUTANTS: Mutant[] = [
     test: "test/overload.test.ts",
     pattern: "a scan method's overload",
   },
+  {
+    name: "ordered-index-list-owned-only",
+    breaks: "an ordered index shard lists only the range it owns, not uncleaned entries it gave away",
+    edits: [{ file: "src/indexed/global-index.ts", find: "    const lo = compareText(request.lo, shardLo) > 0 ? request.lo : shardLo;\n    const hi = shardHi === null ? request.hi : request.hi === null ? shardHi : compareText(request.hi, shardHi) < 0 ? request.hi : shardHi;", replace: "    const lo = request.lo;\n    const hi = request.hi;" }],
+    test: "test/ordered-index.test.ts",
+    pattern: "moving a row across a range split",
+  },
 ];
 
 /** A mutant whose text to change is gone from the source. */

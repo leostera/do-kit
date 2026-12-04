@@ -125,6 +125,7 @@ export const App = defineActor({
       with: [atMost(1)],
       label: "List in order",
       description: "Starts a listing of the whole table through the ordered index.",
+      sources: ["src/indexed/client.ts#IndexedTableClient.listRange"],
       when: (s) => !s.started,
       run(s) {
         s.started = true;
@@ -144,6 +145,7 @@ export const App = defineActor({
     },
     nextPage: {
       description: "Asks the index shard named in the cursor for the entries after it.",
+      sources: ["src/indexed/client.ts#IndexedTableClient.listRange"],
       when: (s) => s.started && !s.done && !s.waiting,
       sends: [Page],
       run(s, _, ctx) {
@@ -154,6 +156,7 @@ export const App = defineActor({
     entries: {
       on: Entries_,
       description: "Returns the page; at the end of its shard's range, the cursor names the next shard.",
+      sources: ["src/indexed/client.ts#IndexedTableClient.listRange"],
       run(s, msg) {
         if (!s.waiting || msg.as !== s.leaf) return;
         s.waiting = false;
@@ -167,6 +170,7 @@ export const App = defineActor({
     pageMoved: {
       on: PageMoved,
       description: "The shard named in the cursor split: the cursor names the half holding the positions after it.",
+      sources: ["src/sharded/client.ts#ShardedClient.routeTallied", "src/sharded/client.ts#ShardedClient.learn"],
       sends: [Page],
       run(s, _msg, ctx) {
         if (!s.waiting) return;
@@ -178,11 +182,13 @@ export const App = defineActor({
     pageNotReady: {
       on: PageNotReady,
       description: "The new shard is not serving yet: asks again shortly.",
+      sources: ["src/sharded/client.ts#ShardedClient.routeTallied"],
       starts: ["retryPage"],
       run: (_s, _msg, ctx) => ctx.start("retryPage"),
     },
     retryPage: {
       description: "Asks the new shard for the page again.",
+      sources: ["src/sharded/client.ts#ShardedClient.routeTallied"],
       after: "a few milliseconds",
       sends: [Page],
       run(s, _, ctx) {
@@ -192,6 +198,7 @@ export const App = defineActor({
     pageFailed: {
       on: failed(Page),
       description: "A page call failed: asks the same shard again.",
+      sources: ["src/sharded/client.ts#ShardedClient.routeTallied"],
       sends: [Page],
       run(s, failure, ctx) {
         if (s.waiting) ctx.send(failure.to, Page, failure.payload);
@@ -263,6 +270,7 @@ export const RowShard = defineActor({
     deliverMoved: {
       on: DeliverMoved,
       description: "The index shard split: the change goes to the half whose range holds it.",
+      sources: ["src/sharded/client.ts#ShardedClient.routeTallied", "src/sharded/client.ts#ShardedClient.learn"],
       run(s, msg) {
         s.knowsSplit = true;
         const c = s.outbox.find((c) => c.id === msg.id);
@@ -272,6 +280,7 @@ export const RowShard = defineActor({
     deliverAgain: {
       on: DeliverHeld,
       description: "The index shard is copying that range: sends the change again.",
+      sources: ["src/sharded/index.ts#ShardedObject.holding", "src/sharded/client.ts#ShardedClient.routeTallied"],
       run(s, msg) {
         const c = s.outbox.find((c) => c.id === msg.id);
         if (c) c.sent = false;
@@ -280,6 +289,7 @@ export const RowShard = defineActor({
     deliverNotReady: {
       on: DeliverNotReady,
       description: "The new index shard is not serving yet: sends the change again.",
+      sources: ["src/sharded/client.ts#ShardedClient.routeTallied"],
       run(s, msg) {
         const c = s.outbox.find((c) => c.id === msg.id);
         if (c) c.sent = false;
@@ -314,6 +324,7 @@ export const Index = defineActor({
       with: [atMost(1)],
       label: "Split by range",
       description: `Splits at ${SPLIT}: snapshots its storage for a new shard that takes ${SPLIT} and above.`,
+      sources: ["src/sharded/index.ts#ShardedObject.split", "src/indexed/global-index.ts#GlobalIndex.chooseSplitKey"],
       when: (s) => !s.splitting,
       sends: [Copy],
       run(s, _inputs, ctx) {
@@ -337,7 +348,7 @@ export const Index = defineActor({
     apply: {
       on: Deliver,
       description: "Stores the change by version; refuses it if the range moved, or is being copied.",
-      sources: ["src/indexed/global-index.ts#GlobalIndex.indexApply", "src/indexed/global-index.ts#GlobalIndex.applied"],
+      sources: ["src/indexed/global-index.ts#GlobalIndex.indexRangeApply", "src/indexed/global-index.ts#GlobalIndex.applied"],
       sends: [Delivered, DeliverMoved, DeliverHeld],
       run(s, msg, ctx) {
         if (msg.as === "root" && s.committed) return ctx.reply(DeliverMoved, { id: msg.id });
@@ -349,7 +360,7 @@ export const Index = defineActor({
     page: {
       on: Page,
       description: "Lists its entries after the cursor, in order; answers moved when asked as the shard it was before the split.",
-      sources: ["src/indexed/global-index.ts#GlobalIndex.indexPage", "src/indexed/global-index.ts#GlobalIndex.page"],
+      sources: ["src/indexed/global-index.ts#GlobalIndex.indexRangePage", "src/indexed/global-index.ts#GlobalIndex.rangePage"],
       sends: [Entries_, PageMoved],
       run(s, msg, ctx) {
         if (msg.as === "root" && s.committed) return ctx.reply(PageMoved, {});
@@ -405,7 +416,7 @@ export const Upper = defineActor({
     apply: {
       on: Deliver,
       description: "Not serving yet: not ready. Serving: stores the change by version.",
-      sources: ["src/indexed/global-index.ts#GlobalIndex.indexApply", "src/indexed/global-index.ts#GlobalIndex.applied"],
+      sources: ["src/indexed/global-index.ts#GlobalIndex.indexRangeApply", "src/indexed/global-index.ts#GlobalIndex.applied"],
       sends: [Delivered, DeliverNotReady],
       run(s, msg, ctx) {
         if (!s.active) return ctx.reply(DeliverNotReady, { id: msg.id });
@@ -416,7 +427,7 @@ export const Upper = defineActor({
     page: {
       on: Page,
       description: "Not serving yet: not ready. Serving: lists its entries after the cursor.",
-      sources: ["src/indexed/global-index.ts#GlobalIndex.indexPage", "src/indexed/global-index.ts#GlobalIndex.page"],
+      sources: ["src/indexed/global-index.ts#GlobalIndex.indexRangePage", "src/indexed/global-index.ts#GlobalIndex.rangePage"],
       sends: [Entries_, PageNotReady],
       run(s, msg, ctx) {
         if (!s.active) return ctx.reply(PageNotReady, {});

@@ -13,6 +13,8 @@ export interface GlobalIndexInfo {
   readonly columns: readonly string[];
   readonly unique: boolean;
   readonly partition: number;
+  readonly sparse: boolean;
+  readonly consistency: "consistent" | "eventual";
 }
 
 /**
@@ -32,8 +34,27 @@ export function globalIndexes<Row extends RowShape>(schema: TableSchema<Row>): G
     const columns = def.columns;
     const unique = def.unique === true;
     const partition = def.partition ?? def.columns.length;
-    return { name, id: `${name}~${fingerprint(JSON.stringify([columns, unique, partition]))}`, columns, unique, partition };
+    const sparse = def.sparse === true;
+    const consistency = def.consistency ?? "consistent";
+    const defKey = sparse ? [columns, unique, partition, true] : [columns, unique, partition];
+    return { name, id: `${name}~${fingerprint(JSON.stringify(defKey))}`, columns, unique, partition, sparse, consistency };
   });
+}
+
+/** The sharded object name of a range-split (`partition: 0`) global index. */
+export function rangeTreeName(tableName: string, indexId: string): string {
+  return `${tableName}~range:${indexId}`;
+}
+
+/** Whether `name` names a range-split (`partition: 0`) global index tree. */
+export function isRangeTreeName(name: string): boolean {
+  return name.includes("~range:");
+}
+
+/** The table name of a range-split global index tree name. */
+export function baseTableNameOf(name: string): string {
+  const at = name.indexOf("~range:");
+  return at < 0 ? name : name.slice(0, at);
 }
 
 /** The routing key of an index's partition (`index` is the index's id). */
@@ -67,6 +88,7 @@ function fingerprint(text: string): string {
 export function entryOf<Row extends RowShape>(schema: TableSchema<Row>, ix: GlobalIndexInfo, row: RowShape): EntryAddress | null {
   const values = ix.columns.map((c) => encodeValue(schema, c, row[c]));
   if (ix.unique && values.some((v) => v === null)) return null;
+  if (ix.sparse && values[0] === null) return null;
   const key = encodeValue(schema, schema.primaryKey, row[schema.primaryKey]);
   return { index: ix.name, route: routeOf(ix.id, values.slice(0, ix.partition)), entry: encodeIndexKey(ix.unique ? values : [...values, key]) };
 }
@@ -135,4 +157,45 @@ export interface IndexPage {
   readonly rows: readonly { readonly row: RowShape; readonly version: number; readonly entry: string }[];
   /** Up to where every match was reported; null: the end. */
   readonly frontier: string | null;
+}
+
+/** One range-split index shard's part of an ordered listing (`partition: 0`, RFD0012). */
+export interface RangePageRequest {
+  readonly route: string;
+  readonly direction: "asc" | "desc";
+  /** Inclusive lower bound of the queried range. */
+  readonly lo: string;
+  /** Exclusive upper bound of the queried range (`null`: unbounded above). */
+  readonly hi: string | null;
+  /** Entry key to seek strictly past (`>` for asc, `<` for desc). */
+  readonly after: string | null;
+  /** Encoded column 0 when querying a single-column prefix with no `where`, for O(1) single-shard count. */
+  readonly prefixCol0: string | null;
+  readonly where: readonly Condition[];
+  readonly limit: number;
+  readonly budget: number;
+}
+
+export interface RangePage {
+  readonly rows: readonly { readonly owner: string; readonly row: RowShape; readonly version: number; readonly entry: string }[];
+  /** Up to where every match in this shard's range was reported; null: this shard's range ended. */
+  readonly frontier: string | null;
+  /** The range `[shardLo, shardHi)` this shard owns. */
+  readonly shardLo: string;
+  readonly shardHi: string | null;
+  /** Exact count of `prefixCol0` when 100% of `prefixCol0` lives on this shard; else null. */
+  readonly prefixCount: number | null;
+}
+
+export interface RangeCountRequest {
+  readonly route: string;
+  readonly lo: string;
+  readonly hi: string | null;
+  readonly prefixCol0: string | null;
+}
+
+export interface RangeCount {
+  readonly count: number;
+  readonly shardLo: string;
+  readonly shardHi: string | null;
 }

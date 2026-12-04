@@ -139,7 +139,7 @@ export type StubOptions = DurableObjectNamespaceGetDurableObjectOptions & { read
 /** `presplit`, on "moved": the tree's initial depth, so the client routes to it directly. */
 export type CallAnswer<R> =
   | { readonly ok: R }
-  | { readonly moved: string; readonly presplit?: number }
+  | { readonly moved: string; readonly presplit?: number; readonly splitKeys?: Readonly<Record<string, string>> }
   | { readonly notReady: string; readonly until?: number }
   | { readonly stale: string }
   /** The shard got to the call past its deadline (the caller gave up on it): nothing was applied. */
@@ -159,6 +159,8 @@ export interface NodeDescription {
   readonly bits: string;
   /** The tree's initial depth, as this shard knows it (0: none). */
   readonly presplit: number;
+  /** Range-split trees only: the half-open key interval `[lo, hi)` (`hi` null: unbounded above). */
+  readonly range?: { readonly lo: string; readonly hi: string | null };
   /** "copy": a split's copy that does not serve yet; "new": never used. */
   readonly state: "shard" | "splitting" | "copy" | "new";
   /** Rows of keys this object owns. */
@@ -279,7 +281,7 @@ export interface CallCounters {
 type Steps = { -readonly [K in keyof SplitSteps]: SplitSteps[K] };
 
 /** A split in progress: writes to `right` wait for `released`, and are counted for its record. */
-type Hold = { epoch: number; right: string; released: Promise<void>; deadline: number; held: number; notReady: number; heldMsMax: number };
+type Hold = { epoch: number; right: string; splitKey?: string; released: Promise<void>; deadline: number; held: number; notReady: number; heldMsMax: number };
 
 /** An atomic call's share prepared here (RFD0008): its keys are held until it is resolved. */
 type AtomicHold = { readonly tx: string; readonly primaryKey: string; readonly deadline: number; readonly method: string; readonly keys: readonly string[]; readonly staged: unknown };
@@ -321,6 +323,16 @@ export interface UpdateResult<V, R> {
 function ownsHash(bits: string, hash: string): boolean {
   for (let i = 0; i < bits.length; i++) if (hashBit(hash, i) !== bits[i]) return false;
   return true;
+}
+
+/** Whether key `key` is in the half-open range `[lo, hi)` (`hi` null: unbounded above). */
+function ownsRangeKey(range: readonly [string, string | null], key: string): boolean {
+  return compareText(range[0], key) <= 0 && (range[1] === null || compareText(key, range[1]) < 0);
+}
+
+/** Whether `[lo, hi)` is the highest shard holding keys strictly below `upper` (`lo < upper <= hi`). */
+function ownsRangeBelow(range: readonly [string, string | null], upper: string): boolean {
+  return compareText(range[0], upper) < 0 && (range[1] === null || compareText(upper, range[1]) <= 0);
 }
 
 /** The hashes a shard owns, inclusive, as 16-hex-digit strings (they sort like the numbers). */
@@ -536,6 +548,9 @@ interface Meta {
    * depth create themselves. Every shard of the tree records the same one.
    */
   presplit?: number;
+  /** Range-split trees only: `[lo, hi)` (`hi` null: unbounded above), and split keys along `bits`. */
+  range?: readonly [string, string | null];
+  splitKeys?: Readonly<Record<string, string>>;
   /** The shard this one split from and when (null for the root). */
   parent: string | null;
   splitAt: number;
@@ -619,6 +634,26 @@ export abstract class ShardedObject<Env = unknown, V = unknown> extends DurableO
   /** Whether the subclass routes keys by something other than themselves. */
   protected routesByKey(): boolean {
     return this.routeOf === ShardedObject.prototype.routeOf;
+  }
+
+  /** Whether `name` splits by key range (at keys `chooseSplitKey` picks) rather than by hash bits. */
+  protected rangeSplit(_name: string): boolean {
+    return false;
+  }
+
+  /** For a range-split tree: the key splitting `[lo, hi)` into `[lo, key)` and `[key, hi)`, or null. */
+  protected chooseSplitKey(_lo: string, _hi: string | null, _trigger: SplitTrigger): string | null {
+    return null;
+  }
+
+  /** For a range-split tree: whether `[lo, splitKey)` and `[splitKey, hi)` both hold rows. */
+  protected rangeSplitHalves(_lo: string, _hi: string | null, _splitKey: string): { rows: number | null; rightRows: number | null; left: boolean; right: boolean } {
+    return { rows: null, rightRows: null, left: true, right: true };
+  }
+
+  /** For a range-split tree: the half-open key interval `[lo, hi)` this shard owns, or null. */
+  protected ownedKeyRange(): readonly [string, string | null] | null {
+    return this.meta?.range ?? null;
   }
 
   /** `splitPolicy`, checked once (a subclass sets it after the constructor here runs). */
@@ -992,6 +1027,7 @@ export abstract class ShardedObject<Env = unknown, V = unknown> extends DurableO
   /** Whether `key` is this shard's now. Keys of a split's moving half stay this shard's until it commits. */
   protected owns(key: string): boolean {
     if (!this.meta) throw new Error("node has no name yet");
+    if (this.meta.range) return ownsRangeKey(this.meta.range, key);
     return ownsHash(this.meta.bits, this.routeHash(key));
   }
 
@@ -1383,7 +1419,18 @@ export abstract class ShardedObject<Env = unknown, V = unknown> extends DurableO
   private assertOwner(keys: readonly string[]): void {
     const meta = this.meta;
     if (meta?.state !== "shard") throw new Moved();
+    if (meta.range) {
+      for (const key of keys) if (!ownsRangeKey(meta.range, key)) throw new Moved();
+      return;
+    }
     for (const key of keys) if (!ownsHash(meta.bits, this.routeHash(key))) throw new Moved();
+  }
+
+  /** Throws Moved unless this range shard serves and owns `probes` (strictly below when `below`). */
+  protected assertRangeOwns(probes: readonly string[], below = false): void {
+    const meta = this.meta;
+    if (meta?.state !== "shard" || !meta.range) throw new Moved();
+    for (const key of probes) if (!(below ? ownsRangeBelow(meta.range, key) : ownsRangeKey(meta.range, key))) throw new Moved();
   }
 
   /**
@@ -1460,7 +1507,12 @@ export abstract class ShardedObject<Env = unknown, V = unknown> extends DurableO
   /** What an update of these keys waits for, if any: a split copying them, or an atomic call (not `exceptTx`) holding them. */
   private holding(keys: readonly string[], exceptTx?: string): Waiting | null {
     const hold = this.hold;
-    if (hold) for (const key of keys) if (ownsHash(hold.right, this.routeHash(key))) return { released: hold.released, until: hold.deadline, atomic: false };
+    if (hold) {
+      for (const key of keys) {
+        const inRight = hold.splitKey !== undefined ? compareText(key, hold.splitKey) >= 0 : ownsHash(hold.right, this.routeHash(key));
+        if (inRight) return { released: hold.released, until: hold.deadline, atomic: false };
+      }
+    }
     const held = this.heldKeys();
     if (held.size > 0) {
       for (const key of keys) {
@@ -1529,6 +1581,34 @@ export abstract class ShardedObject<Env = unknown, V = unknown> extends DurableO
       if (error instanceof Moved) return this.answered(this.moved(bits));
       if (error instanceof NotReady) return this.answered({ notReady: bits, until: error.until });
       if (error instanceof Full) return { full: bits, bytes: error.bytes, cap: error.cap };
+      throw error;
+    }
+  }
+
+  /** A call routed by key range (RFD0012): `below` routes exclusive upper bounds `lo < key <= hi`. */
+  async shardedRangeCall(name: string, bits: string, method: string, keys: readonly string[], payloads: readonly unknown[] | null, args: readonly unknown[], below = false, stubOptions: StubOptions | null = null, deadline: number | null = null, sentAt: number | null = null): Promise<CallAnswer<unknown>> {
+    this.assertNotWiped();
+    this.callerStubOptions = stubOptions;
+    const answer = this.arrive(name, bits);
+    if (answer) return this.answered(answer);
+    const range = this.meta?.range;
+    if (!range) throw new Error(`${nodeName(name, bits)} is not a range-split shard`);
+    for (const key of keys) {
+      if (!(below ? ownsRangeBelow(range, key) : ownsRangeKey(range, key))) return this.answered({ stale: bits });
+    }
+    this.counters.calls++;
+    this.countCall(keys.length);
+    const fn = this.routedMethod(method);
+    try {
+      const ok = await this.measured(method, deadline, sentAt, () => (fn as (...a: unknown[]) => Promise<unknown>).call(this, keys, payloads, ...args));
+      this.counters.ok++;
+      return { ok };
+    } catch (error) {
+      if (error instanceof Moved) return this.answered(this.moved(bits));
+      if (error instanceof NotReady) return this.answered({ notReady: bits, until: error.until });
+      if (error instanceof Full) return { full: bits, bytes: error.bytes, cap: error.cap };
+      if (error instanceof Expired) return { expired: bits };
+      if (error instanceof Overloaded) return this.answered({ overloaded: error.toAnswer() });
       throw error;
     }
   }
@@ -1660,7 +1740,11 @@ export abstract class ShardedObject<Env = unknown, V = unknown> extends DurableO
   private moved(bits: string): CallAnswer<never> {
     const meta = this.meta!;
     const moved = meta.bits.length > bits.length ? meta.bits.slice(0, -1) : bits;
-    return meta.presplit ? { moved, presplit: meta.presplit } : { moved };
+    return {
+      moved,
+      ...(meta.presplit ? { presplit: meta.presplit } : {}),
+      ...(meta.splitKeys ? { splitKeys: meta.splitKeys } : {}),
+    };
   }
 
   /**
@@ -1698,6 +1782,10 @@ export abstract class ShardedObject<Env = unknown, V = unknown> extends DurableO
 
   /** A new shard, empty and serving: the root (at the initial depth), or one at the tree's depth. */
   private create(name: string, bits: string): void {
+    if (this.rangeSplit(name)) {
+      this.saveMeta({ name, bits: "", state: "shard", epoch: 0, splitting: null, activate: null, cleanup: [], range: ["", null], splitKeys: {}, parent: null, splitAt: Date.now() });
+      return;
+    }
     const presplit = bits.length;
     this.saveMeta({ name, bits, state: "shard", epoch: 0, splitting: null, activate: null, cleanup: [], ...(presplit > 0 ? { presplit } : {}), parent: presplit > 0 ? bits.slice(0, -1) : null, splitAt: Date.now() });
   }
@@ -1711,7 +1799,7 @@ export abstract class ShardedObject<Env = unknown, V = unknown> extends DurableO
   private arrive(name: string, bits: string): CallAnswer<never> | null {
     if (!this.meta) {
       if (hostBits(bits) !== "") return { notReady: bits };
-      this.create(name, "0".repeat(this.policy.initialDepth ?? 0));
+      this.create(name, this.rangeSplit(name) ? "" : "0".repeat(this.policy.initialDepth ?? 0));
     }
     const meta = this.meta!;
     // Storage copied from another object and not claimed yet: it keeps that object's meta.
@@ -1807,9 +1895,11 @@ export abstract class ShardedObject<Env = unknown, V = unknown> extends DurableO
 
   private loadLoggedAt = 0;
 
-  /** Whether an atomic call holds a key of the shard `bits`. */
-  private holdsIn(bits: string): boolean {
-    for (const key of this.heldKeys().keys()) if (ownsHash(bits, this.routeHash(key))) return true;
+  /** Whether an atomic call holds a key of the shard `bits` (or at/above `splitKey` for range splits). */
+  private holdsIn(bits: string, splitKey?: string): boolean {
+    for (const key of this.heldKeys().keys()) {
+      if (splitKey !== undefined ? compareText(key, splitKey) >= 0 : ownsHash(bits, this.routeHash(key))) return true;
+    }
     return false;
   }
 
@@ -1857,12 +1947,26 @@ export abstract class ShardedObject<Env = unknown, V = unknown> extends DurableO
     const before = this.meta;
     if (!before || this.hold || this.warming || before.state !== "shard" || before.bits.length >= this.policy.maxDepth) return false;
     const right = `${before.bits}1`;
-    // A key of the half that moves held for an atomic call keeps the shard whole until the call
-    // ends (milliseconds, or a hold's deadline): a hold and the share it keeps belong to one
-    // object. Holds of the half that stays stay here, and the copy drops them.
-    if (this.holdsIn(right)) return false;
-    const [rightLo] = hashRange(right);
-    const counted = this.splitHalves(rightLo);
+    let splitKey: string | undefined;
+    let counted: { rows: number | null; rightRows: number | null; left: boolean; right: boolean };
+    if (before.range) {
+      const [lo, hi] = before.range;
+      const chosen = this.chooseSplitKey(lo, hi, trigger);
+      if (chosen === null || !(compareText(lo, chosen) < 0 && (hi === null || compareText(chosen, hi) < 0))) {
+        this.quietUntil = this.splitEndedAt = Date.now();
+        return false;
+      }
+      if (this.holdsIn(right, chosen)) return false;
+      splitKey = chosen;
+      counted = this.rangeSplitHalves(lo, hi, chosen);
+    } else {
+      // A key of the half that moves held for an atomic call keeps the shard whole until the call
+      // ends (milliseconds, or a hold's deadline): a hold and the share it keeps belong to one
+      // object. Holds of the half that stays stay here, and the copy drops them.
+      if (this.holdsIn(right)) return false;
+      const [rightLo] = hashRange(right);
+      counted = this.splitHalves(rightLo);
+    }
     // The floor: an automatic split that would move none of the rows, or all of them, frees
     // nothing (rows that share one route never part). An operator's split goes ahead.
     if (trigger !== "operator" && !(counted.left && counted.right)) {
@@ -1884,13 +1988,13 @@ export abstract class ShardedObject<Env = unknown, V = unknown> extends DurableO
     const warm = Date.now() - warmStarted;
     // Meanwhile the meta may have been saved (cleanup progress): split from the current one.
     const meta = this.meta;
-    if (!meta || meta.bits !== before.bits || meta.state !== "shard" || meta.epoch !== before.epoch || this.hold || this.holdsIn(right)) return false;
+    if (!meta || meta.bits !== before.bits || meta.state !== "shard" || meta.epoch !== before.epoch || this.hold || this.holdsIn(right, splitKey)) return false;
     const epoch = meta.epoch + 1;
     let release!: () => void;
     const started = Date.now();
     const timeout = this.policy.splitTimeoutMs ?? 60_000;
     // Only the `finally` below releases the hold: nothing that can throw goes between the two.
-    const hold = { epoch, right, released: new Promise<void>((resolve) => (release = resolve)), deadline: started + timeout, held: 0, notReady: 0, heldMsMax: 0 };
+    const hold: Hold = { epoch, right, ...(splitKey === undefined ? {} : { splitKey }), released: new Promise<void>((resolve) => (release = resolve)), deadline: started + timeout, held: 0, notReady: 0, heldMsMax: 0 };
     this.hold = hold;
     let copy: "native" | "logical" | null = null;
     const steps = { warm, handOut: 0, snapshot: 0, restore: 0, restoreInside: 0, copyRows: 0, claim: 0, claimAttempts: 0, claimError: null as string | null };
@@ -1902,13 +2006,14 @@ export abstract class ShardedObject<Env = unknown, V = unknown> extends DurableO
     try {
       this.saveMeta({ ...meta, epoch, splitting: epoch, from: this.ctx.id.toString(), splitStart: { at: started, trigger, rows: counted.rows, rightRows: counted.rightRows } });
       const live = () => this.hold === hold && Date.now() - started < timeout;
-      const copied = this.copyAndClaim(right, epoch, live, steps, (method) => (copy = method));
+      const copied = this.copyAndClaim(right, epoch, live, steps, (method) => (copy = method), splitKey);
       copied.catch(() => {}); // after a timeout nobody waits for it
       const expired = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`split did not finish in ${timeout} ms`)), timeout)));
       const method = await Promise.race([copied, expired]);
       // The copy is claimed: from this transaction on, the right half is the sibling's.
       const now = this.meta!;
-      this.saveMeta({ ...now, bits: `${meta.bits}0`, splitting: null, splitStart: null, activate: { bits: right, epoch, at: Date.now() }, cleanup: [...now.cleanup, hashRange(right)], cleanedRows: 0, foreign: true, parent: meta.bits, splitAt: Date.now(), lastSplit: { copy: method, ms: Date.now() - started }, splits: record("split", null) });
+      const rangeCommit = splitKey === undefined ? { cleanup: [...now.cleanup, hashRange(right)] } : { range: [now.range![0], splitKey] as const, splitKeys: { ...now.splitKeys, [meta.bits]: splitKey } };
+      this.saveMeta({ ...now, bits: `${meta.bits}0`, splitting: null, splitStart: null, activate: { bits: right, epoch, at: Date.now() }, ...rangeCommit, cleanedRows: 0, foreign: true, parent: meta.bits, splitAt: Date.now(), lastSplit: { copy: method, ms: Date.now() - started }, splits: record("split", null) });
       this.calls.clear();
       this.quietUntil = this.splitEndedAt = Date.now();
       console.log(JSON.stringify({ event: "split", node: nodeName(meta.name, meta.bits), copy: method, ms: Date.now() - started }));
@@ -1947,7 +2052,7 @@ export abstract class ShardedObject<Env = unknown, V = unknown> extends DurableO
   }
 
   /** Copies this object's storage to the right sibling, then claims the copy there. */
-  private async copyAndClaim(right: string, epoch: number, live: () => boolean, steps: Steps, copied: (method: "native" | "logical") => void): Promise<"native" | "logical"> {
+  private async copyAndClaim(right: string, epoch: number, live: () => boolean, steps: Steps, copied: (method: "native" | "logical") => void, splitKey?: string): Promise<"native" | "logical"> {
     let t = Date.now();
     await this.beforeHandOut();
     steps.handOut = Date.now() - t;
@@ -1960,7 +2065,7 @@ export abstract class ShardedObject<Env = unknown, V = unknown> extends DurableO
       steps.claimAttempts++;
       try {
         // A fresh stub each time: the sibling restarts to apply the restore, which breaks the old one.
-        const claimed = await this.node(right).shardedClaim(meta.name, right, meta.bits, epoch);
+        const claimed = await this.node(right).shardedClaim(meta.name, right, meta.bits, epoch, splitKey);
         steps.claim = Date.now() - t;
         if (claimed) return method;
       } catch (error) {
@@ -2401,7 +2506,9 @@ export abstract class ShardedObject<Env = unknown, V = unknown> extends DurableO
       else this.saveMeta({ ...now, cleanedRows: (now.cleanedRows ?? 0) + deleted });
     } else if (meta.foreign) {
       const bits = meta.bits;
-      const deleted = this.ctx.storage.transactionSync(() => this.cleanupForeign((key) => ownsHash(bits, this.routeHash(key)), DELETE_BATCH_ROWS));
+      const range = meta.range;
+      const owns = range ? (key: string) => ownsRangeKey(range, key) : (key: string) => ownsHash(bits, this.routeHash(key));
+      const deleted = this.ctx.storage.transactionSync(() => this.cleanupForeign(owns, DELETE_BATCH_ROWS));
       const cleaned = this.cleanedForeign;
       this.cleanedForeign = 0;
       if (deleted === 0) this.saveMeta({ ...this.meta!, foreign: false, cleanedRows: (this.meta!.cleanedRows ?? 0) + cleaned });
@@ -2561,32 +2668,49 @@ export abstract class ShardedObject<Env = unknown, V = unknown> extends DurableO
    * Claims the copy for the shard `bits`, if it is the copy made by attempt `epoch` of its parent:
    * becomes that shard, not serving yet, and deletes the rows of the half it does not own.
    */
-  async shardedClaim(name: string, bits: string, parent: string, epoch: number): Promise<boolean> {
+  async shardedClaim(name: string, bits: string, parent: string, epoch: number, splitKey?: string): Promise<boolean> {
     this.assertNotWiped();
     const meta = this.meta;
     if (!meta || meta.name !== name) return false;
     if (meta.bits === bits) return meta.epoch === epoch && meta.state === "copy"; // claimed already
     if (!this.isUnclaimedCopy() || meta.bits !== parent || meta.splitting !== epoch) return false; // not this copy
+    if (meta.range && splitKey === undefined) return false;
     this.receiving = null; // claimed: no batch may change it now
     this.ctx.storage.transactionSync(() => {
-      this.afterClone((key) => ownsHash(bits, this.routeHash(key)));
-      this.dropForeignHolds(bits);
-      // The parent's meta (copied with its storage) gives the tree's presplit depth.
-      this.saveMeta({ name, bits, state: "copy", epoch, splitting: null, activate: null, cleanup: this.outside(bits), foreign: true, ...(meta.presplit ? { presplit: meta.presplit } : {}), ...(meta.routes ? { routes: meta.routes } : {}), parent, splitAt: Date.now() });
+      const rightRange = meta.range ? ([splitKey!, meta.range[1]] as const) : null;
+      const owns = rightRange ? (key: string) => ownsRangeKey(rightRange, key) : (key: string) => ownsHash(bits, this.routeHash(key));
+      this.afterClone(owns);
+      this.dropForeignHolds(owns);
+      // The parent's meta (copied with its storage) gives the tree's presplit depth or range.
+      this.saveMeta({
+        name,
+        bits,
+        state: "copy",
+        epoch,
+        splitting: null,
+        activate: null,
+        cleanup: rightRange ? [] : this.outside(bits),
+        ...(rightRange ? { range: rightRange, splitKeys: { ...meta.splitKeys, [parent]: splitKey! } } : {}),
+        foreign: true,
+        ...(meta.presplit ? { presplit: meta.presplit } : {}),
+        ...(meta.routes ? { routes: meta.routes } : {}),
+        parent,
+        splitAt: Date.now(),
+      });
     });
     await this.armAlarm(Date.now());
     return true;
   }
 
   /**
-   * Deletes the atomic holds copied from the parent that hold none of `bits`' keys: they hold the
-   * half the parent kept, which the parent resolves. (A split waits out holds before it starts, so
-   * these are prepares that arrived while it ran, on the half that stays.)
+   * Deletes the atomic holds copied from the parent that hold none of the claimed shard's keys:
+   * they hold the half the parent kept, which the parent resolves. (A split waits out holds before
+   * it starts, so these are prepares that arrived while it ran, on the half that stays.)
    */
-  private dropForeignHolds(bits: string): void {
+  private dropForeignHolds(owns: (key: string) => boolean): void {
     this.atomicReady = null;
     if (!this.hasAtomicTables()) return;
-    for (const h of this.loadHolds()) if (!h.keys.some((key) => ownsHash(bits, this.routeHash(key)))) this.sql.exec("DELETE FROM sharded_atomic_holds WHERE tx = ?", h.tx);
+    for (const h of this.loadHolds()) if (!h.keys.some(owns)) this.sql.exec("DELETE FROM sharded_atomic_holds WHERE tx = ?", h.tx);
     this.held = null;
   }
 
@@ -2695,7 +2819,7 @@ export abstract class ShardedObject<Env = unknown, V = unknown> extends DurableO
     const state = !meta ? "new" : this.hold ? "splitting" : meta.state === "copy" || this.isUnclaimedCopy() ? "copy" : "shard";
     const activatePendingMs = meta?.activate ? Date.now() - (meta.activate.at ?? meta.splitAt) : null;
     const cleanup = { pendingRanges: (meta?.cleanup.length ?? 0) + (meta?.foreign ? 1 : 0), rows: meta?.cleanedRows ?? 0 };
-    return { bits: meta?.bits ?? "", presplit: meta?.presplit ?? 0, state, rows, storedRows, callsPerSecond: this.rate(), lastSplit: meta?.lastSplit ?? null, lastSplitError: meta?.lastSplitError ?? null, splits: meta?.splits ?? [], counters, databaseSize, activatePendingMs, cleanup, alarm };
+    return { bits: meta?.bits ?? "", presplit: meta?.presplit ?? 0, ...(meta?.range ? { range: { lo: meta.range[0], hi: meta.range[1] } } : {}), state, rows, storedRows, callsPerSecond: this.rate(), lastSplit: meta?.lastSplit ?? null, lastSplitError: meta?.lastSplitError ?? null, splits: meta?.splits ?? [], counters, databaseSize, activatePendingMs, cleanup, alarm };
   }
 }
 

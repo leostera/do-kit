@@ -8,7 +8,7 @@ import { checkSplitPolicy, DEFAULT_SPLIT_POLICY, keyHash, Overloaded, shardObjec
 import type { AtomicStep } from "../../../src/sharded/atomic.ts";
 import { defineCommands, defineTable, ShardedTable, table, TableClient, type Command, type Decision, type ListQuery, type TableSchema } from "../../../src/table/index.ts";
 import type { ShardPage, ShardPageRequest } from "../../../src/table/schema.ts";
-import { GlobalIndex, IndexedTable, indexedTable, type IndexedListQuery } from "../../../src/indexed/index.ts";
+import { GlobalIndex, IndexedTable, indexedTable, rangeTreeName, type IndexedListQuery } from "../../../src/indexed/index.ts";
 import { entryOf, globalIndexes } from "../../../src/indexed/entries.ts";
 import { storageReport, type StorageReport } from "./storage-report.ts";
 import { graphRoute, type GraphEnv, type GraphRequest } from "./workgraph.ts";
@@ -30,6 +30,8 @@ interface Env extends GraphEnv {
   readonly USER_INDEXES: DurableObjectNamespace<UserIndexes>;
   readonly EVOLVING_USERS: DurableObjectNamespace<EvolvingUsers>;
   readonly EVOLVING_USER_INDEXES: DurableObjectNamespace<EvolvingUserIndexes>;
+  readonly ORDERED_ITEMS: DurableObjectNamespace<OrderedItems>;
+  readonly ORDERED_ITEM_INDEXES: DurableObjectNamespace<OrderedItemIndexes>;
   /** Set when deployed: every request carries it as a bearer token (the routes can delete data). */
   readonly TEST_TOKEN?: string;
 }
@@ -231,6 +233,57 @@ export const users = defineTable<User>({
   },
 });
 
+export const userCommands = defineCommands<User>()({
+  rename: (current, args: { name: string }): Decision<User, string | null> =>
+    current ? { result: args.name, write: { ...current.row, name: args.name } } : { result: null },
+  setEmail: (current, args: { email: string }): Decision<User, boolean> =>
+    current ? { result: true, write: { ...current.row, email: args.email } } : { result: false },
+});
+
+export type OrderedItem = {
+  key: string;
+  id: string;
+  tenant: string;
+  listedTenant: string | null;
+  name: string;
+  createdAt: number;
+  lastPushAt: number | null;
+};
+
+export const orderedItems = defineTable<OrderedItem>({
+  version: 1,
+  primaryKey: "key",
+  columns: {
+    key: "text",
+    id: "text",
+    tenant: "text",
+    listedTenant: "text",
+    name: "text",
+    createdAt: "integer",
+    lastPushAt: "integer",
+  },
+  globalIndexes: {
+    byCreatedAll: { columns: ["createdAt", "id"], partition: 0 },
+    byTenantCreated: { columns: ["listedTenant", "createdAt", "id"], partition: 0, sparse: true },
+    byTenantPush: { columns: ["listedTenant", "lastPushAt", "id"], partition: 0, sparse: true },
+    byTenantEventual: { columns: ["tenant", "name"], partition: 0, consistency: "eventual" },
+  },
+});
+
+export const orderedItemCommands = defineCommands<OrderedItem>()({
+  register: (current, args: { item: OrderedItem }): Decision<OrderedItem, "created" | "exists"> =>
+    current ? { result: "exists" } : { result: "created", write: args.item },
+  markReady: (current, args: { updatedAt: number }): Decision<OrderedItem, OrderedItem | null> => {
+    if (!current) return { result: null };
+    const next: OrderedItem = { ...current.row, listedTenant: current.row.tenant, createdAt: args.updatedAt };
+    return { result: next, write: next };
+  },
+  tombstone: (current, _args: null): Decision<OrderedItem, boolean> => {
+    if (!current) return { result: false };
+    return { result: true, write: { ...current.row, listedTenant: null } };
+  },
+});
+
 /** `target[prop]`, bound to `target` if it is a method (the runtime's objects check `this`). */
 function bound(target: object, prop: string | symbol): unknown {
   const value = Reflect.get(target, prop);
@@ -429,6 +482,7 @@ export class Users extends IndexedTable<Env, User> {
     return this.ownedRowCount();
   }
   protected table = users;
+  protected override commands = userCommands;
   private readonly log = new StatementLog(this.ctx.storage);
   private readonly alarms = countSetAlarm(this.ctx.storage);
   /** setAlarm calls of this instance since the last reset. */
@@ -621,6 +675,38 @@ export class EvolvingUserIndexes extends GlobalIndex<Env> {
   }
   protected rowNodes(): DurableObjectNamespace<ShardedObject<Env, never>> {
     return this.env.EVOLVING_USERS as never;
+  }
+}
+
+export class OrderedItems extends IndexedTable<Env, OrderedItem> {
+  protected table = orderedItems;
+  protected override commands = orderedItemCommands;
+  protected override splitPolicy: SplitPolicy = { callsPerSecond: 1e9, windowSeconds: 2, maxDepth: 8, holdWaitMs: 0 };
+  protected nodes(): DurableObjectNamespace<ShardedObject<Env, never>> {
+    return this.env.ORDERED_ITEMS as never;
+  }
+  protected indexNodes(): DurableObjectNamespace<ShardedObject<Env, never>> {
+    return this.env.ORDERED_ITEM_INDEXES as never;
+  }
+}
+
+export class OrderedItemIndexes extends GlobalIndex<Env> {
+  protected override splitPolicy: SplitPolicy = { callsPerSecond: 1e9, windowSeconds: 2, maxDepth: 8, holdWaitMs: 0 };
+  protected nodes(): DurableObjectNamespace<ShardedObject<Env, never>> {
+    return this.env.ORDERED_ITEM_INDEXES as never;
+  }
+  protected rowNodes(): DurableObjectNamespace<ShardedObject<Env, never>> {
+    return this.env.ORDERED_ITEMS as never;
+  }
+  protected override cleanupForeign(owns: (key: string) => boolean, limit: number): number {
+    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS test_flags (paused INTEGER NOT NULL)");
+    if (this.ctx.storage.sql.exec("SELECT paused FROM test_flags WHERE paused = 1").toArray().length) return 1;
+    return super.cleanupForeign(owns, limit);
+  }
+  async pauseCleanup(paused: boolean): Promise<void> {
+    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS test_flags (paused INTEGER NOT NULL)");
+    this.ctx.storage.sql.exec("DELETE FROM test_flags");
+    this.ctx.storage.sql.exec("INSERT INTO test_flags (paused) VALUES (?)", paused ? 1 : 0);
   }
 }
 
@@ -1439,7 +1525,7 @@ export class PresplitCounters extends CounterBase {
 const keptClients = new Map<string, ReturnType<typeof sharded<CounterBase>>>();
 
 function namespace(env: Env, cls: string): DurableObjectNamespace<CounterBase> {
-  return (cls === "users" ? env.USERS : cls === "userIndexes" ? env.USER_INDEXES : cls === "evolvingUsers" ? env.EVOLVING_USERS : cls === "auto" ? env.AUTO_COUNTERS : cls === "presplit" ? env.PRESPLIT_COUNTERS : cls === "routed" ? env.ROUTED_COUNTERS : cls === "routedTable" ? env.ROUTED_DOCS : cls === "table" ? env.DOCS : cls === "tableDefaultHold" ? env.DOCS_DEFAULT_HOLD : cls === "presplitTable" ? env.PRESPLIT_DOCS : cls === "evolving" ? env.EVOLVING : cls === "flaky" ? env.FLAKY : cls === "oldAlarm" ? env.OLD_ALARM : env.COUNTERS) as never;
+  return (cls === "ordered" ? env.ORDERED_ITEMS : cls === "orderedIndexes" ? env.ORDERED_ITEM_INDEXES : cls === "users" ? env.USERS : cls === "userIndexes" ? env.USER_INDEXES : cls === "evolvingUsers" ? env.EVOLVING_USERS : cls === "auto" ? env.AUTO_COUNTERS : cls === "presplit" ? env.PRESPLIT_COUNTERS : cls === "routed" ? env.ROUTED_COUNTERS : cls === "routedTable" ? env.ROUTED_DOCS : cls === "table" ? env.DOCS : cls === "tableDefaultHold" ? env.DOCS_DEFAULT_HOLD : cls === "presplitTable" ? env.PRESPLIT_DOCS : cls === "evolving" ? env.EVOLVING : cls === "flaky" ? env.FLAKY : cls === "oldAlarm" ? env.OLD_ALARM : env.COUNTERS) as never;
 }
 
 /** POST /indexed {name, op, args}: one call of the indexed table client, or a test hook. */
@@ -1449,7 +1535,7 @@ function outcomeOf(error: unknown): unknown {
   return { threw: String(error), name: e?.name ?? null, settled: e?.settled ?? null, refused: e?.refused ?? null, unknown: e?.unknown ?? null, results: e?.results ?? null };
 }
 
-async function indexedOp(env: Env, body: { name: string; op: string; args: unknown[]; cls?: "evolving"; version?: number }): Promise<unknown> {
+async function indexedOp(env: Env, body: { name: string; op: string; args: unknown[]; cls?: "evolving" | "ordered"; version?: number }): Promise<unknown> {
   // "try:<op>": the op, and what its error says if it throws.
   if (body.op.startsWith("try:")) return indexedOp(env, { ...body, op: body.op.slice(4) }).then((ok) => ({ ok }), outcomeOf);
   // "evolving": the table that gains its unique index after `upgrade` (args: the shards' bits),
@@ -1458,8 +1544,15 @@ async function indexedOp(env: Env, body: { name: string; op: string; args: unkno
     for (const bits of body.args as string[]) await env.EVOLVING_USERS.get(env.EVOLVING_USERS.idFromName(shardObjectName(body.name, bits))).upgrade(body.version ?? 2).catch(() => {});
     return null;
   }
-  const [rowNs, indexNs] = body.cls === "evolving" ? [env.EVOLVING_USERS as unknown as typeof env.USERS, env.EVOLVING_USER_INDEXES as unknown as typeof env.USER_INDEXES] : [env.USERS, env.USER_INDEXES];
-  const t = indexedTable(rowNs, indexNs, body.name, body.version === 3 ? usersV3 : users);
+  const [rowNs, indexNs] =
+    body.cls === "ordered"
+      ? [env.ORDERED_ITEMS as unknown as typeof env.USERS, env.ORDERED_ITEM_INDEXES as unknown as typeof env.USER_INDEXES]
+      : body.cls === "evolving"
+        ? [env.EVOLVING_USERS as unknown as typeof env.USERS, env.EVOLVING_USER_INDEXES as unknown as typeof env.USER_INDEXES]
+        : [env.USERS, env.USER_INDEXES];
+  const schema = body.cls === "ordered" ? (orderedItems as unknown as typeof users) : body.version === 3 ? usersV3 : users;
+  const commands = body.cls === "ordered" ? orderedItemCommands : userCommands;
+  const t = indexedTable(rowNs, indexNs, body.name, schema, { commands: commands as never });
   const rows = sharded(rowNs, body.name);
   const indexes = sharded(indexNs, body.name);
   const untyped = (client: unknown) => client as { call(keys: readonly string[], method: string, payloads: readonly unknown[] | null): Promise<{ positions: number[]; result: unknown[] }[]>; scan(method: string, ...a: unknown[]): Promise<unknown[]> };
@@ -1500,8 +1593,9 @@ async function indexedOp(env: Env, body: { name: string; op: string; args: unkno
       return flat(untyped(rows).call(body.args[1] as string[], body.args[0] as string, body.args[2] as unknown[]));
     case "indexStats":
       return untyped(indexes).scan("indexStats");
-    case "count": // rows in the table: each row shard's own count, summed
-      return { ok: ((await untyped(rows).scan("testCount")) as number[]).reduce((a, b) => a + b, 0) };
+    case "count": // with no args: rows in the table; with a query: t.count(query)
+      if (body.args.length === 0) return { ok: ((await untyped(rows).scan("testCount")) as number[]).reduce((a, b) => a + b, 0) };
+      break;
     case "lateOldPut": { // [row]: a put of byEmail (the v2 schema's), as a row shard of an earlier deploy would send it
       const ix = globalIndexes(users).find((g) => g.name === "byEmail")!;
       const row = body.args[0] as User;
@@ -1512,6 +1606,22 @@ async function indexedOp(env: Env, body: { name: string; op: string; args: unkno
       return untyped(rows).scan("outboxKeys");
     case "outbox":
       return (await untyped(rows).scan("outboxSize")).reduce((a: number, b) => a + (b as number), 0);
+    case "splitRange": { // [indexName, bits]: splits a range-split GlobalIndex shard
+      const ix = globalIndexes(schema).find((g) => g.name === (body.args[0] as string))!;
+      const tree = rangeTreeName(body.name, ix.id);
+      return indexNs.get(indexNs.idFromName(shardObjectName(tree, body.args[1] as string))).shardedSplit(tree, body.args[1] as string);
+    }
+    case "pauseRangeCleanup": { // [indexName, bits, paused]
+      const ix = globalIndexes(schema).find((g) => g.name === (body.args[0] as string))!;
+      const tree = rangeTreeName(body.name, ix.id);
+      const ns = env.ORDERED_ITEM_INDEXES;
+      await ns.get(ns.idFromName(shardObjectName(tree, body.args[1] as string))).pauseCleanup(body.args[2] as boolean);
+      return null;
+    }
+    case "rangeTreeName": { // [indexName]
+      const ix = globalIndexes(schema).find((g) => g.name === (body.args[0] as string))!;
+      return rangeTreeName(body.name, ix.id);
+    }
     case "split": // [side, bits]
       return (body.args[0] === "rows" ? rowNs : indexNs).get((body.args[0] === "rows" ? rowNs : indexNs).idFromName(shardObjectName(body.name, body.args[1] as string))).shardedSplit(body.name, body.args[1] as string);
     case "failStatementOnce": { // [side, bits, text]

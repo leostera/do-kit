@@ -44,9 +44,17 @@ export interface GlobalIndexDef<Row extends RowShape> {
   readonly unique?: boolean;
   /**
    * How many leading columns pick the index shard: entries with the same values of those live on
-   * one shard, sorted by the rest. A unique index is partitioned by all its columns (the default).
+   * one shard, sorted by the rest. `0` splits the index by key range instead (RFD0012). A unique
+   * index is partitioned by all its columns (the default).
    */
   readonly partition?: number;
+  /** Skip rows whose first indexed column is null, keeping tombstones/drafts out of the index. */
+  readonly sparse?: boolean;
+  /**
+   * Whether a write waits for this index's entries before returning (`"consistent"`, the default)
+   * or returns once the row and its outbox entry commit (`"eventual"`, RFD0012).
+   */
+  readonly consistency?: "consistent" | "eventual";
 }
 
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
@@ -135,9 +143,10 @@ export function defineTable<Row extends RowShape>(schema: TableSchema<Row>): Tab
       if (type === "json") throw new Error(`global index ${name}: json column ${col} cannot be indexed`);
     }
     const partition = def.partition ?? def.columns.length;
-    if (partition === 0) throw new Error(`global index ${name}: partition 0 (by range) is not built yet`);
-    if (!Number.isInteger(partition) || partition < 1 || partition > def.columns.length) throw new Error(`global index ${name}: partition must be from 1 to ${def.columns.length}`);
+    if (!Number.isInteger(partition) || partition < 0 || partition > def.columns.length) throw new Error(`global index ${name}: partition must be from 0 to ${def.columns.length}`);
     if (def.unique && partition !== def.columns.length) throw new Error(`global index ${name}: a unique index is partitioned by all its columns`);
+    if (def.unique && def.consistency === "eventual") throw new Error(`global index ${name}: a unique index cannot have eventual consistency`);
+    if (def.consistency !== undefined && def.consistency !== "consistent" && def.consistency !== "eventual") throw new Error(`global index ${name}: consistency must be "consistent" or "eventual"`);
   }
   // Indexes keep their keys in tables of their own: they add no column.
   const width = columns.length + 2;
@@ -275,6 +284,8 @@ export interface ListPage<Row> {
   readonly rows: readonly Versioned<Row>[];
   /** For the next page; null when the listing is done. */
   readonly cursor: string | null;
+  /** Exact entry count of the queried prefix when answered from a single range shard. */
+  readonly count?: number;
 }
 
 /**
@@ -355,6 +366,31 @@ export function encodeIndexKey(values: readonly SqlValue[]): string {
 const HEX = Array.from({ length: 256 }, (_, b) => b.toString(16).padStart(2, "0"));
 const ENCODER = new TextEncoder();
 const FLOAT = new DataView(new ArrayBuffer(8));
+
+/**
+ * Exclusive upper bound (`hi`) of all `encodeIndexKey` keys whose leading columns equal the
+ * non-empty `prefixHex` (`encodeIndexKey(prefix)`): the next column starts with `00`, `01` or `02`,
+ * while a longer string with a NUL continues with `ff` after `prefixHex`'s trailing `00`.
+ */
+export function prefixUpperBound(prefixHex: string): string {
+  return `${prefixHex}03`;
+}
+
+/** Extracts the hex encoding of column 0 from an `encodeIndexKey` string. */
+export function firstEncodedColumn(entryHex: string): string {
+  const tag = entryHex.slice(0, 2);
+  if (tag === "00") return "00";
+  if (tag === "01") return entryHex.slice(0, 18);
+  if (tag === "02") {
+    for (let i = 2; i < entryHex.length; i += 2) {
+      if (entryHex.slice(i, i + 2) === "00") {
+        if (entryHex.slice(i + 2, i + 4) === "ff") i += 2;
+        else return entryHex.slice(0, i + 2);
+      }
+    }
+  }
+  return entryHex;
+}
 
 /**
  * A short fingerprint of what a cursor belongs to: the index (its name and columns, so a cursor

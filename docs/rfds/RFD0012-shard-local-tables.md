@@ -1,10 +1,10 @@
 # RFD0012 - Shard-local tables: ShardedTable answers from one shard, IndexedTable across them
 
 - Feature Name: `shard-local-tables`
-- Status: Draft (the ShardedTable removals built)
+- Status: Draft (built)
 - Author: `leostera`
 - Start Date: `2026-11-15`
-- Updated: `2026-11-15`
+- Updated: `2026-12-04`
 - Discussion PR: none
 - Tracking Issue: none
 

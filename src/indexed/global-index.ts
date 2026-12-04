@@ -2,12 +2,34 @@
 // index of one table, on a sharded object of their own, routed by index name and partition values.
 // Entries are derived from the rows: a row shard delivers them, and settles any reservation the
 // index cannot decide alone.
-import { keyHash, sharded, ShardedObject } from "../sharded/index.js";
+import { keyHash, sharded, ShardedObject, type SplitTrigger } from "../sharded/index.js";
 import type { Untyped } from "../table/client.js";
-import { readToEnd, type Condition, type RowShape, type SqlValue, type Versioned } from "../table/schema.js";
-import { indexIdOfRoute, routeRangeOf, type ApplyAnswer, type IndexOp, type IndexPage, type IndexPageRequest, type ReserveAnswer, type ResolveAnswer } from "./entries.js";
+import { compareText, firstEncodedColumn, prefixUpperBound, readToEnd, type Condition, type RowShape, type SqlValue, type Versioned } from "../table/schema.js";
+import {
+  baseTableNameOf,
+  indexIdOfRoute,
+  isRangeTreeName,
+  routeRangeOf,
+  type ApplyAnswer,
+  type IndexOp,
+  type IndexPage,
+  type IndexPageRequest,
+  type RangeCount,
+  type RangeCountRequest,
+  type RangePage,
+  type RangePageRequest,
+  type ReserveAnswer,
+  type ResolveAnswer,
+} from "./entries.js";
 
 const ENTRIES = "global_index_entries";
+const PREFIX_COUNTS = "global_index_prefix_counts";
+/** Recent put keys kept in memory on a range shard to detect append-heavy tail splits (RFD0012). */
+const RECENT_PUTS = 64;
+/** Rowid probes sampled to pick a split key on a large range shard without scanning. */
+const SPLIT_PROBES = 128;
+/** Small range shards read their owned keys directly up to this limit for an exact median. */
+const EXACT_SPLIT_LIMIT = 512;
 /**
  * Ids of indexes a table dropped (or redefined): their entries are deleted by the alarm, and a
  * change to one that comes late (from a deploy still rolling out) is ignored. Kept for good: a few
@@ -83,10 +105,16 @@ export abstract class GlobalIndex<Env> extends ShardedObject<Env, never> {
 
   private migrated = false;
   private rowClient: Untyped | null = null;
+  private cachedRangeRoute: string | null = null;
+  private readonly recentPuts: string[] = [];
   /** Reservations being resolved: one question per entry at a time. */
   private readonly resolving = new Map<string, Promise<void>>();
   private wakeAt: number | null = null;
   private stats = { committed: 0, aborted: 0, applied: 0, ignored: 0 };
+
+  protected override rangeSplit(name: string): boolean {
+    return isRangeTreeName(name);
+  }
 
   // ---- Called by the client and by row shards ----
 
@@ -133,10 +161,46 @@ export abstract class GlobalIndex<Env> extends ShardedObject<Env, never> {
     return routes.map((route, i) => this.page(route, payloads[i]!));
   }
 
+  /** Applies changes delivered by row shards to a range-split (`partition: 0`) global index. */
+  async indexRangeApply(entries: readonly string[], ops: readonly IndexOp[]): Promise<ApplyAnswer[]> {
+    this.migrate();
+    const now = Date.now();
+    const answers = await this.transact(entries, () => ops.map((op) => this.apply(op, now)));
+    if (ops.some((op) => op.kind === "remove")) await this.wake(now + this.tombstoneMs);
+    return answers;
+  }
+
+  /** One page of a range-split (`partition: 0`) global index, within `[lo, hi)`. */
+  async indexRangePage(probes: readonly string[], payloads: readonly RangePageRequest[]): Promise<RangePage[]> {
+    this.migrate();
+    const below = payloads[0]?.direction === "desc";
+    this.assertRangeOwns(probes, below);
+    return payloads.map((req) => this.rangePage(req));
+  }
+
+  /** Counts live entries in `[lo, hi)` on this range-split index shard. */
+  async indexRangeCount(probes: readonly string[], payloads: readonly RangeCountRequest[]): Promise<RangeCount[]> {
+    this.migrate();
+    this.assertRangeOwns(probes, false);
+    const [shardLo, shardHi] = this.ownedKeyRange()!;
+    return payloads.map((req) => ({ count: this.countOwnedRange(req.route, req.lo, req.hi, req.prefixCol0, shardLo, shardHi), shardLo, shardHi }));
+  }
+
   /** Counts, for tests and operators. */
   async indexStats(): Promise<GlobalIndexStats> {
     this.migrate();
     this.assertOwns([]);
+    const range = this.ownedKeyRange();
+    if (range) {
+      const [lo, hi] = range;
+      const n = (where: string) =>
+        (hi === null
+          ? this.db.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ${ENTRIES} WHERE entry >= ? AND ${where}`, lo)
+          : this.db.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ${ENTRIES} WHERE entry >= ? AND entry < ? AND ${where}`, lo, hi)
+        ).one().n;
+      const { committed, aborted, applied, ignored } = this.stats;
+      return { entries: n("removed = 0 AND version > 0"), pending: n("pending IS NOT NULL"), removed: n("removed = 1"), resolved: { committed, aborted }, applied, ignored };
+    }
     const [lo, hi] = this.ownedHashRange();
     const n = (where: string) => this.db.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ${ENTRIES} WHERE hash >= ? AND hash <= ? AND ${where}`, lo, hi).one().n;
     const { committed, aborted, applied, ignored } = this.stats;
@@ -220,13 +284,22 @@ export abstract class GlobalIndex<Env> extends ShardedObject<Env, never> {
   }
 
   private applied(op: IndexOp, now: number): ApplyAnswer | void {
+    const isRange = this.ownedKeyRange() !== null;
+    if (isRange) this.cachedRangeRoute = op.route;
     const e = this.get(op.route, op.entry);
+    const wasLive = Boolean(e && !e.removed && e.version > 0);
     if (op.kind === "put") {
+      if (isRange) {
+        this.recentPuts.push(op.entry);
+        if (this.recentPuts.length > RECENT_PUTS) this.recentPuts.shift();
+      }
       if (!e) {
+        this.markGrowth();
         this.db.exec(
           `INSERT INTO ${ENTRIES} (route, entry, hash, owner, version, row, pending, issued, removed, floor, fenced, at) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 0, 0, 0, ?)`,
           op.route, op.entry, keyHash(op.route), op.owner, op.version, JSON.stringify(op.row), op.token ?? 0, now,
         );
+        if (isRange) this.adjustPrefixCount(op.entry, 1);
         this.stats.applied++;
         return;
       }
@@ -235,6 +308,7 @@ export abstract class GlobalIndex<Env> extends ShardedObject<Env, never> {
         // indexed. Unless that row let go of the value: then this one has it.
         if (!(e.removed && e.pending === null)) return { taken: e.owner };
         this.db.exec(`UPDATE ${ENTRIES} SET owner = ?, version = ?, row = ?, pending = NULL, issued = 0, removed = 0, floor = 0, fenced = 0, at = ? WHERE route = ? AND entry = ?`, op.owner, op.version, JSON.stringify(op.row), now, op.route, op.entry);
+        if (isRange && !wasLive) this.adjustPrefixCount(op.entry, 1);
         this.stats.applied++;
         return;
       }
@@ -244,6 +318,7 @@ export abstract class GlobalIndex<Env> extends ShardedObject<Env, never> {
       const pending = op.token !== null && e.pending !== null && op.token >= e.pending ? null : e.pending;
       if (newer) this.db.exec(`UPDATE ${ENTRIES} SET version = ?, row = ?, removed = 0, pending = ?, at = ? WHERE route = ? AND entry = ?`, op.version, JSON.stringify(op.row), pending, now, op.route, op.entry);
       else if (pending !== e.pending) this.db.exec(`UPDATE ${ENTRIES} SET pending = ? WHERE route = ? AND entry = ?`, pending, op.route, op.entry);
+      if (isRange && newer && !wasLive) this.adjustPrefixCount(op.entry, 1);
       if (newer) this.stats.applied++;
       else this.stats.ignored++;
       return;
@@ -256,6 +331,7 @@ export abstract class GlobalIndex<Env> extends ShardedObject<Env, never> {
     }
     if (!e) {
       // A remove before its put: a tombstone, so the put is ignored when it comes.
+      this.markGrowth();
       this.db.exec(
         `INSERT INTO ${ENTRIES} (route, entry, hash, owner, version, row, pending, issued, removed, floor, fenced, at) VALUES (?, ?, ?, ?, 0, NULL, NULL, 0, 1, ?, 0, ?)`,
         op.route, op.entry, keyHash(op.route), op.owner, op.version, now,
@@ -266,7 +342,19 @@ export abstract class GlobalIndex<Env> extends ShardedObject<Env, never> {
     if (e.owner !== op.owner || op.version <= e.version) return void this.stats.ignored++;
     // A tombstone keeps no copy of the row.
     this.db.exec(`UPDATE ${ENTRIES} SET removed = 1, row = NULL, floor = max(floor, ?), at = ? WHERE route = ? AND entry = ?`, op.version, now, op.route, op.entry);
+    if (isRange && wasLive) this.adjustPrefixCount(op.entry, -1);
     this.stats.applied++;
+  }
+
+  private adjustPrefixCount(entry: string, delta: 1 | -1): void {
+    const prefix = firstEncodedColumn(entry);
+    if (delta > 0) {
+      this.db.exec(`INSERT INTO ${PREFIX_COUNTS} (prefix, n) VALUES (?, 1) ON CONFLICT (prefix) DO UPDATE SET n = n + 1`, prefix);
+    } else {
+      const next = (this.db.exec<{ n: number }>(`SELECT n FROM ${PREFIX_COUNTS} WHERE prefix = ?`, prefix).toArray()[0]?.n ?? 0) - 1;
+      if (next <= 0) this.db.exec(`DELETE FROM ${PREFIX_COUNTS} WHERE prefix = ?`, prefix);
+      else this.db.exec(`UPDATE ${PREFIX_COUNTS} SET n = ? WHERE prefix = ?`, next, prefix);
+    }
   }
 
   // ---- Listings ----
@@ -292,6 +380,149 @@ export abstract class GlobalIndex<Env> extends ShardedObject<Env, never> {
     return { rows, frontier: scanned === request.budget ? last : null };
   }
 
+  private rangePage(request: RangePageRequest): RangePage {
+    const [shardLo, shardHi] = this.ownedKeyRange()!;
+    const lo = compareText(request.lo, shardLo) > 0 ? request.lo : shardLo;
+    const hi = shardHi === null ? request.hi : request.hi === null ? shardHi : compareText(request.hi, shardHi) < 0 ? request.hi : shardHi;
+    const prefixCount =
+      request.prefixCol0 !== null &&
+      request.where.length === 0 &&
+      compareText(shardLo, request.prefixCol0) <= 0 &&
+      (shardHi === null || compareText(prefixUpperBound(request.prefixCol0), shardHi) <= 0)
+        ? (this.db.exec<{ n: number }>(`SELECT n FROM ${PREFIX_COUNTS} WHERE prefix = ?`, request.prefixCol0).toArray()[0]?.n ?? 0)
+        : null;
+    if (hi !== null && compareText(lo, hi) >= 0) {
+      return { rows: [], frontier: null, shardLo, shardHi, prefixCount };
+    }
+    const params: SqlValue[] = [];
+    const matches = request.where.length ? request.where.map((c) => condition(c, params)).join(" AND ") : "1";
+    const rows: RangePage["rows"][number][] = [];
+    let last: string | null = request.after;
+    let scanned = 0;
+    const chunk = (n: number) => {
+      const bind: SqlValue[] = [...params, request.route, lo];
+      let bounds = "entry >= ?";
+      if (hi !== null) {
+        bounds += " AND entry < ?";
+        bind.push(hi);
+      }
+      if (last !== null) {
+        bounds += ` AND entry ${request.direction === "asc" ? ">" : "<"} ?`;
+        bind.push(last);
+      }
+      bind.push(n);
+      return this.db.exec<{ owner: string; entry: string; row: string; version: number; _m: number }>(
+        `SELECT owner, entry, row, version, (${matches}) AS _m FROM ${ENTRIES} WHERE route = ? AND removed = 0 AND version > 0 AND ${bounds} ORDER BY entry ${request.direction === "asc" ? "ASC" : "DESC"} LIMIT ?`,
+        ...bind,
+      );
+    };
+    for (const found of readToEnd(request.budget, chunk, request.limit)) {
+      scanned++;
+      last = found.entry;
+      if (found._m) {
+        rows.push({ owner: found.owner, row: JSON.parse(found.row) as RowShape, version: found.version, entry: found.entry });
+        if (rows.length === request.limit) return { rows, frontier: last, shardLo, shardHi, prefixCount };
+      }
+    }
+    return { rows, frontier: scanned === request.budget ? last : null, shardLo, shardHi, prefixCount };
+  }
+
+  private countOwnedRange(route: string, reqLo: string, reqHi: string | null, prefixCol0: string | null, shardLo: string, shardHi: string | null): number {
+    if (
+      prefixCol0 !== null &&
+      compareText(shardLo, prefixCol0) <= 0 &&
+      (shardHi === null || compareText(prefixUpperBound(prefixCol0), shardHi) <= 0)
+    ) {
+      return this.db.exec<{ n: number }>(`SELECT n FROM ${PREFIX_COUNTS} WHERE prefix = ?`, prefixCol0).toArray()[0]?.n ?? 0;
+    }
+    const lo = compareText(reqLo, shardLo) > 0 ? reqLo : shardLo;
+    const hi = shardHi === null ? reqHi : reqHi === null ? shardHi : compareText(reqHi, shardHi) < 0 ? reqHi : shardHi;
+    if (hi !== null && compareText(lo, hi) >= 0) return 0;
+    return hi === null
+      ? this.db.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ${ENTRIES} WHERE route = ? AND removed = 0 AND version > 0 AND entry >= ?`, route, lo).one().n
+      : this.db.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ${ENTRIES} WHERE route = ? AND removed = 0 AND version > 0 AND entry >= ? AND entry < ?`, route, lo, hi).one().n;
+  }
+
+  // ---- Range splits (RFD0012) ----
+
+  private rangeRoute(): string | null {
+    if (this.cachedRangeRoute === null) {
+      this.cachedRangeRoute = this.db.exec<{ route: string }>(`SELECT route FROM ${ENTRIES} LIMIT 1`).toArray()[0]?.route ?? null;
+    }
+    return this.cachedRangeRoute;
+  }
+
+  protected override rowCounts(rightLo: string | null): { rows: number; storedRows: number; rightRows: number } {
+    const range = this.ownedKeyRange();
+    if (!range) return super.rowCounts(rightLo);
+    this.migrate();
+    const [lo, hi] = range;
+    const route = this.rangeRoute();
+    if (!route) return { rows: 0, storedRows: 0, rightRows: 0 };
+    const storedRows = this.db.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ${ENTRIES}`).one().n;
+    const rows =
+      hi === null
+        ? this.db.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ${ENTRIES} WHERE route = ? AND entry >= ?`, route, lo).one().n
+        : this.db.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ${ENTRIES} WHERE route = ? AND entry >= ? AND entry < ?`, route, lo, hi).one().n;
+    const rightRows =
+      rightLo === null
+        ? 0
+        : hi === null
+          ? this.db.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ${ENTRIES} WHERE route = ? AND entry >= ?`, route, rightLo).one().n
+          : this.db.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ${ENTRIES} WHERE route = ? AND entry >= ? AND entry < ?`, route, rightLo, hi).one().n;
+    return { rows, storedRows, rightRows };
+  }
+
+  protected override rangeSplitHalves(lo: string, hi: string | null, splitKey: string): { rows: number | null; rightRows: number | null; left: boolean; right: boolean } {
+    this.migrate();
+    const route = this.rangeRoute();
+    if (!route) return { rows: 0, rightRows: 0, left: false, right: false };
+    const left = this.db.exec(`SELECT 1 FROM ${ENTRIES} WHERE route = ? AND entry >= ? AND entry < ? LIMIT 1`, route, lo, splitKey).toArray().length > 0;
+    const right =
+      (hi === null
+        ? this.db.exec(`SELECT 1 FROM ${ENTRIES} WHERE route = ? AND entry >= ? LIMIT 1`, route, splitKey)
+        : this.db.exec(`SELECT 1 FROM ${ENTRIES} WHERE route = ? AND entry >= ? AND entry < ? LIMIT 1`, route, splitKey, hi)
+      ).toArray().length > 0;
+    return { rows: null, rightRows: null, left, right };
+  }
+
+  protected override chooseSplitKey(lo: string, hi: string | null, _trigger: SplitTrigger): string | null {
+    this.migrate();
+    const route = this.rangeRoute();
+    if (!route) return null;
+    const head = (
+      hi === null
+        ? this.db.exec<{ entry: string }>(`SELECT entry FROM ${ENTRIES} WHERE route = ? AND removed = 0 AND version > 0 AND entry >= ? ORDER BY entry LIMIT ?`, route, lo, EXACT_SPLIT_LIMIT)
+        : this.db.exec<{ entry: string }>(`SELECT entry FROM ${ENTRIES} WHERE route = ? AND removed = 0 AND version > 0 AND entry >= ? AND entry < ? ORDER BY entry LIMIT ?`, route, lo, hi, EXACT_SPLIT_LIMIT)
+    ).toArray().map((r) => r.entry);
+    if (head.length < 2) return null;
+    if (head.length < EXACT_SPLIT_LIMIT) return this.pickPivot(head, lo, hi);
+    const bounds = this.db.exec<{ loId: number | null; hiId: number | null }>(`SELECT min(rowid) AS loId, max(rowid) AS hiId FROM ${ENTRIES}`).one();
+    if (bounds.loId !== null && bounds.hiId !== null && bounds.hiId > bounds.loId) {
+      const sampled = new Set<string>();
+      const span = bounds.hiId - bounds.loId;
+      for (let i = 0; i < SPLIT_PROBES; i++) {
+        const probeId = bounds.loId + Math.floor((span * i) / (SPLIT_PROBES - 1));
+        const row = this.db.exec<{ entry: string; removed: number; version: number }>(`SELECT entry, removed, version FROM ${ENTRIES} WHERE rowid >= ? LIMIT 1`, probeId).toArray()[0];
+        if (row && row.removed === 0 && row.version > 0 && compareText(lo, row.entry) <= 0 && (hi === null || compareText(row.entry, hi) < 0)) {
+          sampled.add(row.entry);
+        }
+      }
+      const sorted = [...sampled].sort(compareText);
+      if (sorted.length >= 2) return this.pickPivot(sorted, lo, hi);
+    }
+    return this.pickPivot(head, lo, hi);
+  }
+
+  private pickPivot(sorted: readonly string[], lo: string, hi: string | null): string | null {
+    const recent = this.recentPuts.filter((k) => compareText(lo, k) <= 0 && (hi === null || compareText(k, hi) < 0));
+    const p75 = sorted[Math.floor(sorted.length * 0.75)]!;
+    const tailHeavy = sorted.length >= 16 && recent.length >= 16 && recent.filter((k) => compareText(k, p75) >= 0).length >= recent.length * 0.8;
+    const idx = tailHeavy ? Math.min(sorted.length - 1, Math.max(1, Math.floor(sorted.length * 0.9))) : Math.max(1, sorted.length >> 1);
+    const chosen = sorted[idx]!;
+    return compareText(lo, chosen) < 0 && (hi === null || compareText(chosen, hi) < 0) ? chosen : null;
+  }
+
   // ---- Alarms and splits ----
 
   /** Resolves reservations left pending, and drops tombstones past their time. A layer above calls super. */
@@ -301,13 +532,16 @@ export abstract class GlobalIndex<Env> extends ShardedObject<Env, never> {
     // Entries of dropped indexes first: a reservation of one is not worth resolving.
     if (this.deleteDroppedEntries()) return void (await this.wake(Date.now()));
     const now = Date.now();
-    const [lo, hi] = this.ownedHashRange();
-    const stale = this.db
-      // By the partial index of pending entries: the few there are, not every entry of the range.
-      .exec<Entry>(`SELECT * FROM ${ENTRIES} INDEXED BY ${ENTRIES}_pending WHERE pending IS NOT NULL AND at <= ? AND hash >= ? AND hash <= ? LIMIT ?`, now - this.reservationTimeoutMs, lo, hi, RESOLVE_BATCH)
-      .toArray();
-    const results = await Promise.allSettled(stale.map((e) => this.resolve(e.route, e.entry, e.owner, e.issued)));
-    for (const r of results) if (r.status === "rejected") console.error(JSON.stringify({ event: "index-resolve-failed", node: this.nodeLabel(), error: String(r.reason) }));
+    const range = this.ownedKeyRange();
+    if (!range) {
+      const [lo, hi] = this.ownedHashRange();
+      const stale = this.db
+        // By the partial index of pending entries: the few there are, not every entry of the range.
+        .exec<Entry>(`SELECT * FROM ${ENTRIES} INDEXED BY ${ENTRIES}_pending WHERE pending IS NOT NULL AND at <= ? AND hash >= ? AND hash <= ? LIMIT ?`, now - this.reservationTimeoutMs, lo, hi, RESOLVE_BATCH)
+        .toArray();
+      const results = await Promise.allSettled(stale.map((e) => this.resolve(e.route, e.entry, e.owner, e.issued)));
+      for (const r of results) if (r.status === "rejected") console.error(JSON.stringify({ event: "index-resolve-failed", node: this.nodeLabel(), error: String(r.reason) }));
+    }
     this.db.exec(`DELETE FROM ${ENTRIES} WHERE rowid IN (SELECT rowid FROM ${ENTRIES} WHERE removed = 1 AND pending IS NULL AND at < ? LIMIT 1000)`, now - this.tombstoneMs);
     const next = this.db.exec<{ pending: number | null; removed: number | null }>(
       `SELECT (SELECT min(at) FROM ${ENTRIES} WHERE pending IS NOT NULL) AS pending, (SELECT min(at) FROM ${ENTRIES} WHERE removed = 1 AND pending IS NULL) AS removed`,
@@ -347,12 +581,30 @@ export abstract class GlobalIndex<Env> extends ShardedObject<Env, never> {
   protected override forgetStorage(): void {
     this.migrated = false;
     this.dropped = null;
+    this.cachedRangeRoute = null;
+    this.recentPuts.length = 0;
     this.wakeAt = null;
     super.forgetStorage();
   }
 
   protected override cleanupForeign(owns: (key: string) => boolean, limit: number): number {
     this.migrate();
+    const range = this.ownedKeyRange();
+    if (range) {
+      const [lo, hi] = range;
+      const batch = Math.min(limit, CLEANUP_BATCH);
+      const deletedEntries =
+        hi === null
+          ? this.db.exec(`DELETE FROM ${ENTRIES} WHERE rowid IN (SELECT rowid FROM ${ENTRIES} WHERE entry < ? LIMIT ?)`, lo, batch).rowsWritten
+          : this.db.exec(`DELETE FROM ${ENTRIES} WHERE rowid IN (SELECT rowid FROM ${ENTRIES} WHERE entry < ? OR entry >= ? LIMIT ?)`, lo, hi, batch).rowsWritten;
+      this.countCleaned(deletedEntries);
+      if (deletedEntries > 0) return deletedEntries + super.cleanupForeign(owns, limit);
+      const droppedPrefixes =
+        hi === null
+          ? this.db.exec(`DELETE FROM ${PREFIX_COUNTS} WHERE prefix IN (SELECT prefix FROM ${PREFIX_COUNTS} WHERE prefix < ? LIMIT ?)`, lo, batch).rowsWritten
+          : this.db.exec(`DELETE FROM ${PREFIX_COUNTS} WHERE prefix IN (SELECT prefix FROM ${PREFIX_COUNTS} WHERE prefix < ? OR (prefix || '03') > ? LIMIT ?)`, lo, hi, batch).rowsWritten;
+      return droppedPrefixes + super.cleanupForeign(owns, limit);
+    }
     const [lo, hi] = this.ownedHashRange();
     const deleted = this.db.exec(`DELETE FROM ${ENTRIES} WHERE rowid IN (SELECT rowid FROM ${ENTRIES} WHERE hash < ? OR hash > ? LIMIT ?)`, lo, hi, Math.min(limit, CLEANUP_BATCH)).rowsWritten;
     return deleted + super.cleanupForeign(owns, limit);
@@ -372,6 +624,7 @@ export abstract class GlobalIndex<Env> extends ShardedObject<Env, never> {
     this.db.exec(`CREATE INDEX IF NOT EXISTS ${ENTRIES}_removed ON ${ENTRIES} (at) WHERE removed = 1`);
     this.db.exec(`CREATE TABLE IF NOT EXISTS ${META} (name TEXT PRIMARY KEY NOT NULL, value INTEGER NOT NULL) WITHOUT ROWID`);
     this.db.exec(`CREATE TABLE IF NOT EXISTS ${DROPPED} (id TEXT PRIMARY KEY NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID`);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS ${PREFIX_COUNTS} (prefix TEXT PRIMARY KEY NOT NULL, n INTEGER NOT NULL) WITHOUT ROWID`);
     this.migrated = true;
   }
 
@@ -398,7 +651,7 @@ export abstract class GlobalIndex<Env> extends ShardedObject<Env, never> {
       const jurisdiction = this.ctx.id.jurisdiction as DurableObjectJurisdiction | undefined;
       if (jurisdiction) ns = ns.jurisdiction(jurisdiction);
       const options = this.stubOptions();
-      this.rowClient = sharded(ns, this.objectName(), options ? { stubOptions: options } : {}) as unknown as Untyped;
+      this.rowClient = sharded(ns, baseTableNameOf(this.objectName()), options ? { stubOptions: options } : {}) as unknown as Untyped;
     }
     return this.rowClient;
   }

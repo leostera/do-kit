@@ -1,10 +1,45 @@
 // The client of an indexed table: a table client that reserves unique values before it writes,
 // and looks up and lists through global indexes (RFD0003).
 import { sharded, type ShardedClientOptions } from "../sharded/client.js";
-import { TableClient, type Untyped, type WriteOptions } from "../table/client.js";
-import { assertRowFits, decodeCursor, encodeCursor, encodeValue, pageRequest, queryFingerprint, type Condition, type ListPage, type ListQuery, type RowShape, type TableSchema, type Versioned, type WriteResult } from "../table/schema.js";
-import { entryOf, globalIndexes, routeOf, type EntryAddress, type GlobalIndexInfo, type IndexPage, type IndexStatus, type ReserveAnswer } from "./entries.js";
-import type { IndexedShardResult } from "./table.js";
+import { TableClient, type TableClientOptions, type Untyped, type WriteOptions } from "../table/client.js";
+import {
+  assertRowFits,
+  compareText,
+  decodeCursor,
+  encodeCursor,
+  encodeIndexKey,
+  encodeValue,
+  pageRequest,
+  prefixUpperBound,
+  queryFingerprint,
+  type ApplyOutcome,
+  type ApplyRequest,
+  type CommandArgs,
+  type CommandResult,
+  type Commands,
+  type Condition,
+  type ListPage,
+  type ListQuery,
+  type RowShape,
+  type SqlValue,
+  type TableSchema,
+  type Versioned,
+  type WriteResult,
+} from "../table/schema.js";
+import {
+  entryOf,
+  globalIndexes,
+  rangeTreeName,
+  routeOf,
+  type EntryAddress,
+  type GlobalIndexInfo,
+  type IndexPage,
+  type IndexStatus,
+  type RangeCount,
+  type RangePage,
+  type ReserveAnswer,
+} from "./entries.js";
+import type { IndexedApplyShardResult, IndexedShardResult } from "./table.js";
 
 /** Times a write is tried again when a reservation was given up before the row was written. */
 const WRITE_ATTEMPTS = 3;
@@ -12,6 +47,10 @@ const WRITE_ATTEMPTS = 3;
 const RESERVE_ATTEMPTS = 6;
 /** Rounds of index shard calls one page may take, when a sparse filter ran out of budget. */
 const MAX_ROUNDS = 3;
+/** Non-empty range shards one ordered page visits at most (one, or two across a range end). */
+const RANGE_SHARDS_WITH_ROWS = 2;
+/** Empty range shards one ordered page steps past before returning its cursor. */
+const MAX_EMPTY_RANGE_HOPS = 8;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -44,13 +83,33 @@ export class IndexContended extends Error {
 /** A write's result: `conflict` names the unique index another row has the value of (nothing was written; `version` is 0). */
 export type IndexedWriteResult = WriteResult & { readonly conflict?: string };
 
-/** A listing: through a global index with `partition`, its values for the index's leading columns. */
-export type IndexedListQuery = ListQuery & { readonly partition?: readonly unknown[] };
+/**
+ * A listing: through a hash-partitioned global index with `partition`, or a range-ordered global
+ * index (`partition: 0`) with an optional `prefix` of leading column values and `nulls` order.
+ */
+export type IndexedListQuery = ListQuery & {
+  readonly partition?: readonly unknown[];
+  readonly prefix?: readonly unknown[];
+  readonly nulls?: "first" | "last";
+};
+
+export interface IndexedCountQuery {
+  readonly index: string;
+  readonly partition?: readonly unknown[];
+  readonly prefix?: readonly unknown[];
+}
+
+type RangeCursorState =
+  | { readonly dir: "asc"; readonly seg: number; readonly lo: string; readonly after: string | null }
+  | { readonly dir: "desc"; readonly seg: number; readonly hi: string | null };
 
 type Write<Row> = { readonly row: Row } & WriteOptions;
 
-export class IndexedTableClient<Row extends RowShape> extends TableClient<Row> {
+export class IndexedTableClient<Row extends RowShape, C extends Commands<Row> = {}> extends TableClient<Row, C> {
+  private readonly indexNamespace: DurableObjectNamespace<Rpc.DurableObjectBranded>;
+  private readonly shardingOptions: ShardedClientOptions;
   private readonly index: Untyped;
+  private readonly rangeIndexes = new Map<string, Untyped>();
   private readonly globals: GlobalIndexInfo[];
 
   constructor(
@@ -58,13 +117,26 @@ export class IndexedTableClient<Row extends RowShape> extends TableClient<Row> {
     indexNamespace: DurableObjectNamespace<Rpc.DurableObjectBranded>,
     name: string,
     schema: TableSchema<Row>,
-    options: ShardedClientOptions = {},
+    options: TableClientOptions<C> = {},
   ) {
     // Index shards reach row shards with a client of their own, which knows no routeOf.
     if (options.routeOf) throw new Error(`indexed table ${name}: routeOf is not supported on an indexed table`);
     super(namespace, name, schema, options);
+    const { commands: _commands, ...sharding } = options;
+    this.indexNamespace = indexNamespace;
+    this.shardingOptions = sharding;
     this.globals = globalIndexes(schema);
-    this.index = sharded(indexNamespace as never, name, options) as unknown as Untyped;
+    this.index = sharded(indexNamespace as never, name, sharding) as unknown as Untyped;
+  }
+
+  override async apply<K extends keyof C & string>(key: string, command: K, args: CommandArgs<C[K]>): Promise<ApplyOutcome<CommandResult<C[K]>>> {
+    if (this.commands !== null && !Object.hasOwn(this.commands, command)) throw new Error(`no command ${JSON.stringify(command)} in this client's commands`);
+    const request: ApplyRequest = { command, args };
+    const [group] = await this.client.call([key], "tableApply", [request]);
+    const raw = group!.result[0] as IndexedApplyShardResult<CommandResult<C[K]>>;
+    if (raw.indexed === false) throw Object.assign(new IndexPending(key, raw.version), { outcome: raw });
+    if (!raw.ok) return { ok: false, conflict: raw.conflict, constraint: raw.constraint, version: raw.version };
+    return { ok: true, result: raw.result, version: raw.version };
   }
 
   override async put(row: Row, options: WriteOptions = {}): Promise<IndexedWriteResult> {
@@ -159,15 +231,17 @@ export class IndexedTableClient<Row extends RowShape> extends TableClient<Row> {
 
   /**
    * One page of a listing. Through a global index, of one partition (`partition`: the values of its
-   * leading columns), from one index shard, in the index's order; otherwise as a sharded table lists,
-   * walking the row shards.
+   * leading columns) or an ordered range (`partition: 0`, optional `prefix`), in the index's order;
+   * otherwise as a sharded table lists, walking the row shards.
    */
   override async list(query: IndexedListQuery = {}): Promise<ListPage<Row>> {
     const ix = query.index === undefined ? undefined : this.globals.find((g) => g.name === query.index);
     if (!ix) {
-      if (query.partition !== undefined) throw new Error("partition is for global indexes");
+      if (query.partition !== undefined || query.prefix !== undefined) throw new Error("partition and prefix are for global indexes");
       return super.list(query);
     }
+    if (ix.partition === 0) return this.listRange(ix, query);
+    if (query.prefix !== undefined) throw new Error(`global index ${ix.name} is hash-partitioned: pass partition, not prefix`);
     const partition = query.partition ?? [];
     if (partition.length !== ix.partition) throw new Error(`global index ${ix.name} is partitioned by ${ix.partition} column(s): pass partition with their values`);
     const values = ix.columns.slice(0, ix.partition).map((c, i) => encodeValue(this.schema, c, partition[i]));
@@ -185,6 +259,153 @@ export class IndexedTableClient<Row extends RowShape> extends TableClient<Row> {
       if (after === null || rows.length === request0.limit) break;
     }
     return { rows, cursor: after === null ? null : encodeCursor(fingerprint, after) };
+  }
+
+  /**
+   * Counts live entries of an ordered global index (`partition: 0`), optionally under `prefix`:
+   * one call for a single-column prefix that fits in one range shard, else summed across the shards
+   * overlapping the prefix's range.
+   */
+  async count(query: IndexedCountQuery): Promise<number> {
+    const ix = this.globalIndex(query.index);
+    if (ix.partition !== 0) throw new Error(`global index ${ix.name} is hash-partitioned: count requires an ordered global index (partition: 0)`);
+    const prefixInput = query.prefix ?? query.partition ?? [];
+    if (prefixInput.length > ix.columns.length) throw new Error(`global index ${ix.name} has ${ix.columns.length} column(s)`);
+    const values: SqlValue[] = prefixInput.map((v, i) => encodeValue(this.schema, ix.columns[i]!, v));
+    const lo = values.length === 0 ? "" : encodeIndexKey(values);
+    const hi = values.length === 0 ? null : prefixUpperBound(lo);
+    const prefixCol0 = values.length === 1 ? lo : null;
+    const route = routeOf(ix.id, []);
+    const client = this.rangeIndex(ix.id);
+    let total = 0;
+    let curLo = lo;
+    for (;;) {
+      const [group] = await client.read([curLo], "indexRangeCount", [{ route, lo: curLo, hi, prefixCol0 }]);
+      const res = group!.result[0] as RangeCount;
+      total += res.count;
+      if (res.shardHi === null || (hi !== null && compareText(res.shardHi, hi) >= 0)) return total;
+      curLo = res.shardHi;
+    }
+  }
+
+  private async listRange(ix: GlobalIndexInfo, query: IndexedListQuery): Promise<ListPage<Row>> {
+    const prefixInput = query.prefix ?? query.partition ?? [];
+    if (prefixInput.length > ix.columns.length) throw new Error(`global index ${ix.name} has ${ix.columns.length} column(s)`);
+    const values: SqlValue[] = prefixInput.map((v, i) => encodeValue(this.schema, ix.columns[i]!, v));
+    const where = (query.where ?? []).map((c) => this.encodeCondition(c));
+    const request0 = pageRequest({ ...query, where }, null);
+    const dir = request0.direction;
+    const baseLo = values.length === 0 ? "" : encodeIndexKey(values);
+    const baseHi = values.length === 0 ? null : prefixUpperBound(baseLo);
+    const prefixCol0 = values.length === 1 && where.length === 0 ? baseLo : null;
+
+    const segments: { readonly lo: string; readonly hi: string | null }[] =
+      query.nulls === "last" && dir === "asc" && values.length < ix.columns.length
+        ? [
+            { lo: `${baseLo}01`, hi: baseHi },
+            { lo: `${baseLo}00`, hi: `${baseLo}0003` },
+          ]
+        : query.nulls === "first" && dir === "desc" && values.length < ix.columns.length
+          ? [
+              { lo: `${baseLo}00`, hi: `${baseLo}0003` },
+              { lo: `${baseLo}01`, hi: baseHi },
+            ]
+          : [{ lo: baseLo, hi: baseHi }];
+
+    const fingerprint = queryFingerprint(request0, [...ix.columns, JSON.stringify(values), query.nulls ?? "default"]);
+    let state: RangeCursorState | null = query.cursor
+      ? decodeRangeCursor(decodeCursor(query.cursor, fingerprint), dir, segments)
+      : dir === "asc"
+        ? { dir: "asc", seg: 0, lo: segments[0]!.lo, after: null }
+        : { dir: "desc", seg: 0, hi: segments[0]!.hi };
+
+    const client = this.rangeIndex(ix.id);
+    const route = routeOf(ix.id, []);
+    const collected: { owner: string; row: Row; version: number }[] = [];
+    const byOwner = new Map<string, number>();
+    let knownCount: number | undefined;
+    let nonEmptyShards = 0;
+    let emptyHops = 0;
+
+    while (state !== null && collected.length < request0.limit) {
+      const seg = segments[state.seg]!;
+      const needed = request0.limit - collected.length;
+      let page: RangePage;
+      if (state.dir === "asc") {
+        const probe = state.after !== null ? `${state.after}\x00` : state.lo;
+        if (seg.hi !== null && compareText(probe, seg.hi) >= 0) {
+          state = state.seg + 1 < segments.length ? { dir: "asc", seg: state.seg + 1, lo: segments[state.seg + 1]!.lo, after: null } : null;
+          continue;
+        }
+        const [group] = await client.read([probe], "indexRangePage", [{ route, direction: "asc", lo: state.lo, hi: seg.hi, after: state.after, prefixCol0, where, limit: needed, budget: request0.budget }]);
+        page = group!.result[0] as RangePage;
+      } else {
+        const upper = state.hi;
+        if (upper !== null && compareText(upper, seg.lo) <= 0) {
+          state = state.seg + 1 < segments.length ? { dir: "desc", seg: state.seg + 1, hi: segments[state.seg + 1]!.hi } : null;
+          continue;
+        }
+        const probe = upper ?? "\uffff";
+        if (probe === "") {
+          state = state.seg + 1 < segments.length ? { dir: "desc", seg: state.seg + 1, hi: segments[state.seg + 1]!.hi } : null;
+          continue;
+        }
+        const [group] = await client.readBelow([probe], "indexRangePage", [{ route, direction: "desc", lo: seg.lo, hi: upper, after: null, prefixCol0, where, limit: needed, budget: request0.budget }]);
+        page = group!.result[0] as RangePage;
+      }
+
+      if (page.prefixCount !== null && knownCount === undefined) knownCount = page.prefixCount;
+
+      for (const r of page.rows) {
+        const prevIdx = byOwner.get(r.owner);
+        if (prevIdx !== undefined) {
+          // A row whose sort value moved during the listing: keep the newer version (RFD0012).
+          if (r.version > collected[prevIdx]!.version) collected[prevIdx] = { owner: r.owner, row: r.row as Row, version: r.version };
+        } else {
+          byOwner.set(r.owner, collected.length);
+          collected.push({ owner: r.owner, row: r.row as Row, version: r.version });
+        }
+      }
+
+      if (state.dir === "asc") {
+        if (page.frontier !== null) {
+          state = { dir: "asc", seg: state.seg, lo: state.lo, after: page.frontier };
+        } else if (page.shardHi === null || (seg.hi !== null && compareText(page.shardHi, seg.hi) >= 0)) {
+          state = state.seg + 1 < segments.length ? { dir: "asc", seg: state.seg + 1, lo: segments[state.seg + 1]!.lo, after: null } : null;
+        } else {
+          state = { dir: "asc", seg: state.seg, lo: page.shardHi, after: null };
+        }
+      } else {
+        if (page.frontier !== null) {
+          state = { dir: "desc", seg: state.seg, hi: page.frontier };
+        } else if (compareText(page.shardLo, seg.lo) <= 0) {
+          state = state.seg + 1 < segments.length ? { dir: "desc", seg: state.seg + 1, hi: segments[state.seg + 1]!.hi } : null;
+        } else {
+          state = { dir: "desc", seg: state.seg, hi: page.shardLo };
+        }
+      }
+
+      if (page.rows.length > 0) {
+        nonEmptyShards++;
+        if (nonEmptyShards >= RANGE_SHARDS_WITH_ROWS && collected.length < request0.limit) break;
+      } else {
+        emptyHops++;
+        if (emptyHops >= MAX_EMPTY_RANGE_HOPS) break;
+      }
+    }
+
+    const rows = collected.map(({ row, version }) => ({ row, version }));
+    const cursor = state === null ? null : encodeCursor(fingerprint, JSON.stringify(state));
+    return knownCount === undefined ? { rows, cursor } : { rows, cursor, count: knownCount };
+  }
+
+  private rangeIndex(indexId: string): Untyped {
+    let client = this.rangeIndexes.get(indexId);
+    if (!client) {
+      client = sharded(this.indexNamespace as never, rangeTreeName(this.name, indexId), { ...this.shardingOptions, range: true }) as unknown as Untyped;
+      this.rangeIndexes.set(indexId, client);
+    }
+    return client;
   }
 
   /** Results back in `out` at `positions`; returns the positions to write again (their reservation was given up). */
@@ -249,16 +470,35 @@ export class IndexedTableClient<Row extends RowShape> extends TableClient<Row> {
   }
 }
 
+function decodeRangeCursor(raw: string, expectedDir: "asc" | "desc", segments: readonly { readonly lo: string; readonly hi: string | null }[]): RangeCursorState {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("not a cursor of this ordered index");
+  }
+  const obj = (parsed ?? {}) as { dir?: unknown; seg?: unknown; lo?: unknown; after?: unknown; hi?: unknown };
+  if (obj.dir !== expectedDir || typeof obj.seg !== "number" || !Number.isInteger(obj.seg) || obj.seg < 0 || obj.seg >= segments.length) {
+    throw new Error("not a cursor of this ordered index");
+  }
+  if (obj.dir === "asc") {
+    if (typeof obj.lo !== "string" || (obj.after !== null && typeof obj.after !== "string")) throw new Error("not a cursor of this ordered index");
+    return { dir: "asc", seg: obj.seg, lo: obj.lo, after: obj.after };
+  }
+  if (obj.hi !== null && typeof obj.hi !== "string") throw new Error("not a cursor of this ordered index");
+  return { dir: "desc", seg: obj.seg, hi: obj.hi };
+}
+
 /**
  * The client of the indexed table `name`: `namespace` is the binding of an IndexedTable class,
  * `indexNamespace` the binding of its GlobalIndex class, `schema` the table both declare.
  */
-export function indexedTable<T extends Rpc.DurableObjectBranded, I extends Rpc.DurableObjectBranded, Row extends RowShape>(
+export function indexedTable<T extends Rpc.DurableObjectBranded, I extends Rpc.DurableObjectBranded, Row extends RowShape, C extends Commands<Row> = {}>(
   namespace: DurableObjectNamespace<T>,
   indexNamespace: DurableObjectNamespace<I>,
   name: string,
   schema: TableSchema<Row>,
-  options: ShardedClientOptions = {},
-): IndexedTableClient<Row> {
-  return new IndexedTableClient<Row>(namespace as never, indexNamespace as never, name, schema, options);
+  options: TableClientOptions<C> = {},
+): IndexedTableClient<Row, C> {
+  return new IndexedTableClient<Row, C>(namespace as never, indexNamespace as never, name, schema, options);
 }

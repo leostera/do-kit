@@ -4,8 +4,8 @@
 import { keyHash, sharded } from "../sharded/index.js";
 import type { Untyped } from "../table/client.js";
 import { ShardedTable } from "../table/index.js";
-import type { RowShape, Versioned, WriteResult } from "../table/schema.js";
-import { addressKey, entriesOf, entryOf, globalIndexes, indexIdOfRoute, indexNameOfId, routeRangeOf, type GlobalIndexInfo, type ApplyAnswer, type IndexOp, type IndexStatus, type ResolveAnswer, type StoredOp } from "./entries.js";
+import type { ApplyOutcome, RowShape, Versioned, WriteResult } from "../table/schema.js";
+import { addressKey, entriesOf, entryOf, globalIndexes, indexIdOfRoute, indexNameOfId, rangeTreeName, routeRangeOf, type GlobalIndexInfo, type ApplyAnswer, type IndexOp, type IndexStatus, type ResolveAnswer, type StoredOp } from "./entries.js";
 
 const OUTBOX = "indexed_outbox";
 /** The global indexes this shard has seen, and how far each is built over the rows it had before it. */
@@ -76,12 +76,15 @@ export interface WriteTokens {
 
 /** A write's result on the row shard: `indexed` false when its entries were not all delivered in time. */
 export type IndexedShardResult = WriteResult & { readonly indexed?: boolean };
+export type IndexedApplyShardResult<R = unknown> = ApplyOutcome<R> & { readonly indexed?: boolean };
 
 /** The write in progress on this shard (synchronous: one at a time). */
 interface Batch {
   readonly tokens: ReadonlyMap<string, Readonly<Record<string, number>>>;
-  /** Outbox ids written, per key. */
+  /** Consistent outbox ids written, per key. */
   readonly ops: Map<string, number[]>;
+  /** Eventual outbox ids written (sent in background without holding the caller). */
+  readonly eventualOps: number[];
 }
 
 /**
@@ -112,6 +115,7 @@ export abstract class IndexedTable<Env, Row extends RowShape> extends ShardedTab
   private indexMigrated = false;
   private batch: Batch | null = null;
   private indexClient: Untyped | null = null;
+  private readonly rangeClients = new Map<string, Untyped>();
   /** Outbox entries queued or being sent, and who waits for them. */
   private readonly waiting = new Map<number, Waiter>();
   /** Outbox entries queued, not sent yet, oldest first. */
@@ -149,7 +153,8 @@ export abstract class IndexedTable<Env, Row extends RowShape> extends ShardedTab
   protected async indexedTransact<R>(keys: readonly string[], fn: () => R): Promise<R> {
     this.migrate();
     await this.wake(Date.now() + SAFETY_ALARM_MS);
-    const { result, ops } = await this.transact(keys, () => this.inBatch(new Map(), fn));
+    const { result, ops, eventualOps } = await this.transact(keys, () => this.inBatch(new Map(), fn));
+    if (eventualOps.length) void this.deliver(eventualOps).catch((error) => console.error(JSON.stringify({ event: "index-delivery-failed", node: this.nodeLabel(), error: String(error) })));
     const ids = [...ops.values()].flat();
     if (ids.length && !(await this.deliverWithin(ids, this.indexWaitMs))) {
       await this.wake(Date.now() + DELIVERY_RETRY_MS);
@@ -158,13 +163,25 @@ export abstract class IndexedTable<Env, Row extends RowShape> extends ShardedTab
     return result;
   }
 
+  protected override async applyBatch(keys: readonly string[], run: () => ApplyOutcome<unknown>[]): Promise<IndexedApplyShardResult[]> {
+    this.migrate();
+    await this.wake(Date.now() + SAFETY_ALARM_MS);
+    const { result, ops, eventualOps } = await this.transact(keys, () => this.inBatch(new Map(), run));
+    if (eventualOps.length) void this.deliver(eventualOps).catch((error) => console.error(JSON.stringify({ event: "index-delivery-failed", node: this.nodeLabel(), error: String(error) })));
+    const ids = [...ops.values()].flat();
+    const delivered = ids.length === 0 || (await this.deliverWithin(ids, this.indexWaitMs));
+    if (!delivered) await this.wake(Date.now() + DELIVERY_RETRY_MS);
+    return result.map((r, i) => (r.ok && ops.has(keys[i]!) ? { ...r, indexed: delivered } : r));
+  }
+
   protected override async writeBatch(keys: readonly string[], payloads: readonly unknown[] | null, write: () => WriteResult[]): Promise<IndexedShardResult[]> {
     this.migrate();
     // Before the transaction: an outbox left by a crash right after it is delivered by the alarm.
     await this.wake(Date.now() + SAFETY_ALARM_MS);
     const tokens = new Map<string, Readonly<Record<string, number>>>();
     keys.forEach((key, i) => tokens.set(key, (payloads?.[i] as WriteTokens | undefined)?.tokens ?? {}));
-    const { result, ops } = await this.transact(keys, () => this.inBatch(tokens, write));
+    const { result, ops, eventualOps } = await this.transact(keys, () => this.inBatch(tokens, write));
+    if (eventualOps.length) void this.deliver(eventualOps).catch((error) => console.error(JSON.stringify({ event: "index-delivery-failed", node: this.nodeLabel(), error: String(error) })));
     const ids = [...ops.values()].flat();
     const delivered = ids.length === 0 || (await this.deliverWithin(ids, this.indexWaitMs));
     // Not delivered in time: the alarm takes over soon, not at the safety alarm's time.
@@ -172,10 +189,10 @@ export abstract class IndexedTable<Env, Row extends RowShape> extends ShardedTab
     return result.map((r, i) => (r.ok && ops.has(keys[i]!) ? { ...r, indexed: delivered } : r));
   }
 
-  private inBatch<R>(tokens: ReadonlyMap<string, Readonly<Record<string, number>>>, fn: () => R): { result: R; ops: Map<string, number[]> } {
-    this.batch = { tokens, ops: new Map() };
+  private inBatch<R>(tokens: ReadonlyMap<string, Readonly<Record<string, number>>>, fn: () => R): { result: R; ops: Map<string, number[]>; eventualOps: number[] } {
+    this.batch = { tokens, ops: new Map(), eventualOps: [] };
     try {
-      return { result: fn(), ops: this.batch.ops };
+      return { result: fn(), ops: this.batch.ops, eventualOps: this.batch.eventualOps };
     } finally {
       this.batch = null;
     }
@@ -230,8 +247,14 @@ export abstract class IndexedTable<Env, Row extends RowShape> extends ShardedTab
     for (const e of had.values()) ops.push({ kind: "remove", route: e.route, entry: e.entry, owner: key, version });
     const now = Date.now();
     const hash = keyHash(key);
-    const ids = ops.map((op) => this.store.exec<{ id: number }>(`INSERT INTO ${OUTBOX} (key, hash, op, at) VALUES (?, ?, ?, ?) RETURNING id`, key, hash, JSON.stringify(op), now).one().id);
-    if (this.batch && ids.length) this.batch.ops.set(key, [...(this.batch.ops.get(key) ?? []), ...ids]);
+    const eventual = this.eventualIndexIds();
+    const consistentIds: number[] = [];
+    for (const op of ops) {
+      const id = this.store.exec<{ id: number }>(`INSERT INTO ${OUTBOX} (key, hash, op, at) VALUES (?, ?, ?, ?) RETURNING id`, key, hash, JSON.stringify(op), now).one().id;
+      if (this.batch && eventual.has(indexIdOfRoute(op.route))) this.batch.eventualOps.push(id);
+      else consistentIds.push(id);
+    }
+    if (this.batch && consistentIds.length) this.batch.ops.set(key, [...(this.batch.ops.get(key) ?? []), ...consistentIds]);
   }
 
   // ---- Delivery ----
@@ -302,13 +325,36 @@ export abstract class IndexedTable<Env, Row extends RowShape> extends ShardedTab
       if (rows.length) {
         const ops = this.onTheWire(rows.map((r) => JSON.parse(r.op) as StoredOp));
         if (ops.length) {
-          for (const group of await this.indexShards().call(ops.map((op) => op.route), "indexApply", ops)) {
-            (group.result as ApplyAnswer[]).forEach((answer, j) => {
-              const op = ops[group.positions[j]!]!;
-              if (answer && op.kind === "put" && op.backfill) this.hasDuplicates = true;
-              if (answer && op.kind === "put" && op.backfill) this.store.exec(`INSERT OR REPLACE INTO ${DUPLICATES} (ix, key, owner) VALUES (?, ?, ?)`, indexNameOfId(indexIdOfRoute(op.route)), op.owner, answer.taken);
-            });
+          const rangeIds = this.rangeIndexIds();
+          const hashOps: IndexOp[] = [];
+          const rangeOps = new Map<string, IndexOp[]>();
+          for (const op of ops) {
+            const id = indexIdOfRoute(op.route);
+            if (!rangeIds.has(id)) hashOps.push(op);
+            else {
+              let list = rangeOps.get(id);
+              if (!list) rangeOps.set(id, (list = []));
+              list.push(op);
+            }
           }
+          const tasks: Promise<void>[] = [];
+          if (hashOps.length) {
+            tasks.push(
+              (async () => {
+                for (const group of await this.indexShards().call(hashOps.map((op) => op.route), "indexApply", hashOps)) {
+                  (group.result as ApplyAnswer[]).forEach((answer, j) => {
+                    const op = hashOps[group.positions[j]!]!;
+                    if (answer && op.kind === "put" && op.backfill) this.hasDuplicates = true;
+                    if (answer && op.kind === "put" && op.backfill) this.store.exec(`INSERT OR REPLACE INTO ${DUPLICATES} (ix, key, owner) VALUES (?, ?, ?)`, indexNameOfId(indexIdOfRoute(op.route)), op.owner, answer.taken);
+                  });
+                }
+              })(),
+            );
+          }
+          for (const [id, rOps] of rangeOps) {
+            tasks.push(this.rangeIndexShards(id).call(rOps.map((op) => op.entry), "indexRangeApply", rOps).then(() => undefined));
+          }
+          await Promise.all(tasks);
         }
         // Not fenced by a split: a copy drops the outbox it gets (see afterClone), so a delete
         // the copy misses changes nothing.
@@ -492,7 +538,9 @@ export abstract class IndexedTable<Env, Row extends RowShape> extends ShardedTab
     for (const id of ids) {
       try {
         // Once an instance: the fences may take several calls, and the index shards dropped it.
-        if (!this.dropsSent.has(id)) await this.indexShards().scan("indexDrop", id);
+        if (!this.dropsSent.has(id)) {
+          await Promise.all([this.indexShards().scan("indexDrop", id), this.rangeIndexShards(id).wipe()]);
+        }
         this.dropsSent.add(id);
       } catch (error) {
         console.error(JSON.stringify({ event: "index-drop-failed", node: this.nodeLabel(), index: id, error: String(error) }));
@@ -531,10 +579,26 @@ export abstract class IndexedTable<Env, Row extends RowShape> extends ShardedTab
   /** The ids of the schema's global indexes. */
   private liveIndexIds(): ReadonlySet<string> {
     const schema = this.table;
-    if (this.live?.schema !== schema) this.live = { schema, ids: new Set(globalIndexes(schema).map((ix) => ix.id)) };
+    if (this.live?.schema !== schema) {
+      const globals = globalIndexes(schema);
+      this.live = {
+        schema,
+        ids: new Set(globals.map((ix) => ix.id)),
+        rangeIds: new Set(globals.filter((ix) => ix.partition === 0).map((ix) => ix.id)),
+        eventualIds: new Set(globals.filter((ix) => ix.consistency === "eventual").map((ix) => ix.id)),
+      };
+    }
     return this.live.ids;
   }
-  private live: { schema: unknown; ids: ReadonlySet<string> } | null = null;
+  private rangeIndexIds(): ReadonlySet<string> {
+    void this.liveIndexIds();
+    return this.live!.rangeIds;
+  }
+  private eventualIndexIds(): ReadonlySet<string> {
+    void this.liveIndexIds();
+    return this.live!.eventualIds;
+  }
+  private live: { schema: unknown; ids: ReadonlySet<string>; rangeIds: ReadonlySet<string>; eventualIds: ReadonlySet<string> } | null = null;
 
   private tableExists(name: string): boolean {
     return this.store.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`, name).toArray().length > 0;
@@ -656,6 +720,19 @@ export abstract class IndexedTable<Env, Row extends RowShape> extends ShardedTab
       this.indexClient = sharded(ns, this.objectName(), options ? { stubOptions: options } : {}) as unknown as Untyped;
     }
     return this.indexClient;
+  }
+
+  private rangeIndexShards(indexId: string): Untyped {
+    let client = this.rangeClients.get(indexId);
+    if (!client) {
+      let ns = this.indexNodes() as DurableObjectNamespace<Rpc.DurableObjectBranded>;
+      const jurisdiction = this.ctx.id.jurisdiction as DurableObjectJurisdiction | undefined;
+      if (jurisdiction) ns = ns.jurisdiction(jurisdiction);
+      const options = this.stubOptions();
+      client = sharded(ns, rangeTreeName(this.objectName(), indexId), { range: true, ...(options ? { stubOptions: options } : {}) }) as unknown as Untyped;
+      this.rangeClients.set(indexId, client);
+    }
+    return client;
   }
 
   private get store(): SqlStorage {

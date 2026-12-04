@@ -81,6 +81,18 @@ test("an apply to a row its shard is copying waits for the split, then lands onc
   expect(rows.map((r) => r?.row.lastEditAt)).toEqual(keys.map(() => 2));
 }, 60_000);
 
-test("an IndexedTable refuses apply: its writes reserve their index entries first", async () => {
-  expect(post("/table", { cls: "users", name: unique("apply-indexed"), op: "apply", args: ["a", "bump", { by: 1 }] })).rejects.toThrow(/IndexedTable/);
+test("an IndexedTable runs apply when unique columns stay unchanged, and refuses changing a unique column without reservation", async () => {
+  const name = unique("apply-indexed");
+  const put = (row: unknown) => post<{ ok?: { ok: boolean } }>("/indexed", { name, op: "put", args: [row, { ifVersion: 0 }] });
+  const applyIndexed = (key: string, command: string, args: unknown) =>
+    post<{ ok: Outcome<unknown> }>("/indexed", { name, op: "apply", args: [key, command, args] });
+  await put({ id: "u1", email: "ada@example.com", name: "Ada", team: "core", createdAt: 1, active: true });
+
+  const renamed = await applyIndexed("u1", "rename", { name: "Ada Lovelace" });
+  expect(renamed.ok).toEqual({ ok: true, result: "Ada Lovelace", version: 2 });
+  const lookedUp = await post<{ ok: { row: { name: string } } | null }>("/indexed", { name, op: "lookup", args: ["byEmail", ["ada@example.com"]] });
+  expect(lookedUp.ok?.row.name).toBe("Ada Lovelace");
+
+  const refused = await applyIndexed("u1", "setEmail", { email: "new@example.com" });
+  expect(refused.ok).toEqual({ ok: false, conflict: "unique", constraint: "byEmail", version: 2 });
 });
