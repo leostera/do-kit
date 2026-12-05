@@ -1552,7 +1552,8 @@ async function indexedOp(env: Env, body: { name: string; op: string; args: unkno
         : [env.USERS, env.USER_INDEXES];
   const schema = body.cls === "ordered" ? (orderedItems as unknown as typeof users) : body.version === 3 ? usersV3 : users;
   const commands = body.cls === "ordered" ? orderedItemCommands : userCommands;
-  const t = indexedTable(rowNs, indexNs, body.name, schema, { commands: commands as never });
+  const presplitHint = (body as { presplitHint?: number }).presplitHint;
+  const t = indexedTable(rowNs, indexNs, body.name, schema, { commands: commands as never, ...(presplitHint === undefined ? {} : { presplitHint }) });
   const rows = sharded(rowNs, body.name);
   const indexes = sharded(indexNs, body.name);
   const untyped = (client: unknown) => client as { call(keys: readonly string[], method: string, payloads: readonly unknown[] | null): Promise<{ positions: number[]; result: unknown[] }[]>; scan(method: string, ...a: unknown[]): Promise<unknown[]> };

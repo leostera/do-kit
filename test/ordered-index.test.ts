@@ -197,3 +197,14 @@ test("moving a row across a range split while paging never misses a write or sho
   await op(t, "pauseRangeCleanup", "byTenantCreated", "0", false);
   await op(t, "pauseRangeCleanup", "byTenantCreated", "1", false);
 });
+
+test("presplitHint on an IndexedTable applies to row shards only, never breaking range-split GlobalIndex clients", async () => {
+  const t = fresh("ordered-presplit-hint");
+  const hinted = <T>(operation: string, ...args: unknown[]) =>
+    post<T>("/indexed", { cls: "ordered", name: t, presplitHint: 4, op: operation, args });
+
+  await ok(hinted( "put", item("ns1", "alpha", 10), { ifVersion: 0 }));
+  const page = await ok(hinted<Result<ListPage>>("list", { index: "byTenantCreated", prefix: ["ns1"], direction: "asc", limit: 10 }));
+  expect(page.rows.map((r) => r.row.name)).toEqual(["alpha"]);
+  expect(await ok(hinted<Result<number>>("count", { index: "byTenantCreated", prefix: ["ns1"] }))).toBe(1);
+});

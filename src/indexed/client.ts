@@ -122,7 +122,9 @@ export class IndexedTableClient<Row extends RowShape, C extends Commands<Row> = 
     // Index shards reach row shards with a client of their own, which knows no routeOf.
     if (options.routeOf) throw new Error(`indexed table ${name}: routeOf is not supported on an indexed table`);
     super(namespace, name, schema, options);
-    const { commands: _commands, ...sharding } = options;
+    // `presplitHint` describes the row table's initialDepth; GlobalIndex trees have their own
+    // depth (and range-split GlobalIndex trees start unsplit).
+    const { commands: _commands, presplitHint: _presplitHint, ...sharding } = options;
     this.indexNamespace = indexNamespace;
     this.shardingOptions = sharding;
     this.globals = globalIndexes(schema);
